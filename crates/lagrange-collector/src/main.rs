@@ -2,6 +2,7 @@
 
 pub mod catchup;
 pub mod kis_read;
+pub mod raw_import;
 
 use std::env;
 use std::path::PathBuf;
@@ -14,8 +15,12 @@ use lagrange_store::raw::ManifestAuditReport;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use thiserror::Error;
 
-use crate::catchup::{CatchUpRequest, CatchUpScope, run_catchup, run_correct_generation};
+use crate::catchup::{
+    CatchUpRequest, CatchUpScope, compute_etf11_publications_from_root, run_catchup,
+    run_correct_generation,
+};
 use crate::kis_read::{KisReadClient, ReqwestTransport};
+use crate::raw_import::import_etf11_raw_history;
 
 #[derive(Debug, Parser)]
 #[command(name = "lagrange-collector", version, about)]
@@ -48,6 +53,13 @@ enum Command {
         provider: String,
         #[arg(long, default_value = "kr")]
         market: String,
+    },
+    #[command(name = "import-raw-history")]
+    ImportRawHistory {
+        #[arg(long)]
+        batch_dir: PathBuf,
+        #[arg(long)]
+        publish_as_of: Option<TradingDate>,
     },
 }
 
@@ -178,6 +190,37 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let reader = ReadOnlyDataRoot::open(root)?;
             let report = reader.verify_raw_manifest(&provider, &market)?;
             print_manifest_report(&report);
+            Ok(())
+        }
+        Command::ImportRawHistory {
+            batch_dir,
+            publish_as_of,
+        } => {
+            let root = WritableDataRoot::open(data_root())?;
+            let repo = match publish_as_of {
+                Some(_) => Some(connect_repo().await?),
+                None => None,
+            };
+            let summary = import_etf11_raw_history(&root, &batch_dir)?;
+            let etf11_publications = match (publish_as_of, repo) {
+                (Some(as_of), Some(repo)) => {
+                    let publications =
+                        compute_etf11_publications_from_root(&root.as_read_only(), as_of)?;
+                    let published = repo.publish_etf11_batch(&publications).await?;
+                    published.len()
+                }
+                _ => 0,
+            };
+            println!(
+                "import-raw-history batch_id={} symbols={} files_verified={} bars_imported={} bars_added={} partitions_written={} etf11_publications={}",
+                summary.batch_id,
+                summary.symbols,
+                summary.files_verified,
+                summary.bars_imported,
+                summary.bars_added,
+                summary.partitions_written,
+                etf11_publications
+            );
             Ok(())
         }
     }
