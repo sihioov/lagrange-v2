@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveTime, Utc, Weekday};
 use lagrange_core::domain::{InstrumentId, OrderSide, TradingDate, UtcTimestamp};
 use lagrange_core::execution::{
     SignalTargetInput, SignalV2Input, VtsBalanceState, VtsBlockReason, VtsHoldingState,
@@ -43,6 +43,7 @@ pub enum TickOutcome {
     Completed,
     UnknownLocked,
     Reconciled,
+    OutsideMarketHours,
 }
 
 impl TickOutcome {
@@ -56,8 +57,30 @@ impl TickOutcome {
             Self::Completed => "COMPLETED",
             Self::UnknownLocked => "UNKNOWN_LOCKED",
             Self::Reconciled => "RECONCILED",
+            Self::OutsideMarketHours => "OUTSIDE_MARKET_HOURS",
         }
     }
+}
+
+/// Inclusive start of the KRX regular-session order window (KST).
+pub const KRX_ORDER_WINDOW_START: NaiveTime = match NaiveTime::from_hms_opt(9, 0, 0) {
+    Some(time) => time,
+    None => panic!("valid KRX order window start"),
+};
+
+/// Exclusive end of the KRX regular-session order window (KST).
+pub const KRX_ORDER_WINDOW_END: NaiveTime = match NaiveTime::from_hms_opt(15, 20, 0) {
+    Some(time) => time,
+    None => panic!("valid KRX order window end"),
+};
+
+/// KRX regular market hours: Monday through Friday, `09:00:00 <= t < 15:20:00` KST.
+pub fn is_within_krx_order_window(now_kst: DateTime<FixedOffset>) -> bool {
+    matches!(
+        now_kst.weekday(),
+        Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri
+    ) && now_kst.time() >= KRX_ORDER_WINDOW_START
+        && now_kst.time() < KRX_ORDER_WINDOW_END
 }
 
 #[derive(Debug, Error)]
@@ -179,7 +202,11 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             return Ok(TickOutcome::IdleKilled);
         }
 
-        let today_kst = self.clock().date_naive();
+        let now_kst = self.clock();
+        if !is_within_krx_order_window(now_kst) {
+            return Ok(TickOutcome::OutsideMarketHours);
+        }
+        let today_kst = now_kst.date_naive();
         let Some(intent) = self.store.claim_next_approved_intent(today_kst).await? else {
             return Ok(TickOutcome::Idle);
         };
@@ -304,6 +331,22 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
         Ok(TickOutcome::Halted)
     }
 
+    async fn halt_outside_market_hours(
+        &self,
+        intent: &VtsOrderIntentRow,
+        legs: &mut [VtsOrderLegRow],
+        halted_leg_index: Option<usize>,
+    ) -> Result<Option<TickOutcome>, WorkerError> {
+        if let Some(index) = halted_leg_index {
+            self.skip_leg(legs, index).await?;
+        }
+        self.skip_pending_legs(legs).await?;
+        self.store
+            .complete_intent(intent.intent_id, "HALTED", Some("OUTSIDE_MARKET_HOURS"))
+            .await?;
+        Ok(Some(TickOutcome::Halted))
+    }
+
     async fn run_sell_phase(
         &self,
         intent: &VtsOrderIntentRow,
@@ -317,6 +360,9 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             .collect::<Vec<_>>();
         if sell_indices.is_empty() {
             return Ok(None);
+        }
+        if !is_within_krx_order_window(self.clock()) {
+            return self.halt_outside_market_hours(intent, legs, None).await;
         }
         self.store
             .set_intent_status(intent.intent_id, "SELLING", None)
@@ -338,6 +384,11 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             let symbol = legs[index].symbol.clone();
             let limit_price_krw = legs[index].limit_price_krw;
 
+            if !is_within_krx_order_window(self.clock()) {
+                return self
+                    .halt_outside_market_hours(intent, legs, Some(index))
+                    .await;
+            }
             self.reserve_leg(legs, index).await?;
             if self.kill_file.exists() {
                 self.skip_leg(legs, index).await?;
@@ -346,6 +397,11 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
                     .complete_intent(intent.intent_id, "HALTED", Some("KILL_SWITCH_ACTIVE"))
                     .await?;
                 return Ok(Some(TickOutcome::Halted));
+            }
+            if !is_within_krx_order_window(self.clock()) {
+                return self
+                    .halt_outside_market_hours(intent, legs, Some(index))
+                    .await;
             }
             match self
                 .client
@@ -420,6 +476,9 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
         if buy_indices.is_empty() {
             return Ok(None);
         }
+        if !is_within_krx_order_window(self.clock()) {
+            return self.halt_outside_market_hours(intent, legs, None).await;
+        }
         self.store
             .set_intent_status(intent.intent_id, "BUYING", None)
             .await?;
@@ -480,6 +539,11 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
                 return Ok(Some(TickOutcome::Halted));
             }
 
+            if !is_within_krx_order_window(self.clock()) {
+                return self
+                    .halt_outside_market_hours(intent, legs, Some(index))
+                    .await;
+            }
             self.reserve_leg(legs, index).await?;
             if self.kill_file.exists() {
                 self.skip_leg(legs, index).await?;
@@ -488,6 +552,11 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
                     .complete_intent(intent.intent_id, "HALTED", Some("KILL_SWITCH_ACTIVE"))
                     .await?;
                 return Ok(Some(TickOutcome::Halted));
+            }
+            if !is_within_krx_order_window(self.clock()) {
+                return self
+                    .halt_outside_market_hours(intent, legs, Some(index))
+                    .await;
             }
             match self
                 .client
@@ -1590,6 +1659,7 @@ mod tests {
         intents: Vec<VtsOrderIntentRow>,
         legs: Vec<VtsOrderLegRow>,
         snapshots: Vec<NewVtsAccountSnapshot>,
+        intent_status_history: Vec<(Uuid, String)>,
     }
 
     #[derive(Clone)]
@@ -1605,6 +1675,7 @@ mod tests {
                     intents,
                     legs: Vec::new(),
                     snapshots: Vec::new(),
+                    intent_status_history: Vec::new(),
                 })),
             }
         }
@@ -1638,6 +1709,14 @@ mod tests {
 
         fn snapshots(&self) -> Vec<NewVtsAccountSnapshot> {
             self.state.lock().expect("lock").snapshots.clone()
+        }
+
+        fn intent_status_history(&self) -> Vec<(Uuid, String)> {
+            self.state
+                .lock()
+                .expect("lock")
+                .intent_status_history
+                .clone()
         }
     }
 
@@ -1751,6 +1830,9 @@ mod tests {
                 .ok_or(VtsDbError::InvalidRow)?;
             intent.status = status.to_owned();
             intent.error_code = error_code.map(str::to_owned);
+            state
+                .intent_status_history
+                .push((intent_id, status.to_owned()));
             Ok(())
         }
 
@@ -1769,6 +1851,9 @@ mod tests {
             intent.status = status.to_owned();
             intent.error_code = error_code.map(str::to_owned);
             intent.completed_at = Some(Utc::now());
+            state
+                .intent_status_history
+                .push((intent_id, status.to_owned()));
             Ok(())
         }
 
@@ -1945,21 +2030,46 @@ mod tests {
         }
     }
 
+    fn kst_datetime(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+    ) -> DateTime<FixedOffset> {
+        let kst = FixedOffset::east_opt(9 * 3600).expect("kst");
+        kst.with_ymd_and_hms(year, month, day, hour, minute, second)
+            .single()
+            .expect("timestamp")
+    }
+
+    fn make_worker_at(
+        broker: MockBroker,
+        store: FakeStore,
+        kill_file: PathBuf,
+        cano: &str,
+        now_kst: DateTime<FixedOffset>,
+    ) -> VtsWorker<MockBroker, FakeStore> {
+        let client =
+            KisVtsClient::with_min_interval(broker, fixture_credentials(cano), Duration::ZERO);
+        let clock: KstClock = Arc::new(move || now_kst);
+        VtsWorker::with_clock(client, store, kill_file, clock)
+    }
+
     fn make_worker(
         broker: MockBroker,
         store: FakeStore,
         kill_file: PathBuf,
         cano: &str,
     ) -> VtsWorker<MockBroker, FakeStore> {
-        let client =
-            KisVtsClient::with_min_interval(broker, fixture_credentials(cano), Duration::ZERO);
-        let kst = FixedOffset::east_opt(9 * 3600).expect("kst");
-        let fixed_now = kst
-            .with_ymd_and_hms(2026, 12, 23, 9, 0, 0)
-            .single()
-            .expect("timestamp");
-        let clock: KstClock = Arc::new(move || fixed_now);
-        VtsWorker::with_clock(client, store, kill_file, clock)
+        make_worker_at(
+            broker,
+            store,
+            kill_file,
+            cano,
+            kst_datetime(2026, 12, 23, 9, 0, 0),
+        )
     }
 
     #[tokio::test]
@@ -2529,5 +2639,441 @@ mod tests {
             snapshots[0].error_code.as_deref(),
             Some("BALANCE_MALFORMED_RESPONSE")
         );
+    }
+
+    #[test]
+    fn krx_order_window_boundaries_match_regular_market_hours() {
+        assert!(!is_within_krx_order_window(kst_datetime(
+            2026, 12, 23, 8, 59, 59
+        )));
+        assert!(is_within_krx_order_window(kst_datetime(
+            2026, 12, 23, 9, 0, 0
+        )));
+        assert!(is_within_krx_order_window(kst_datetime(
+            2026, 12, 23, 15, 19, 59
+        )));
+        assert!(!is_within_krx_order_window(kst_datetime(
+            2026, 12, 23, 15, 20, 0
+        )));
+        assert!(is_within_krx_order_window(kst_datetime(
+            2026, 12, 24, 10, 0, 0
+        )));
+        assert!(is_within_krx_order_window(kst_datetime(
+            2026, 12, 25, 10, 0, 0
+        )));
+        assert!(!is_within_krx_order_window(kst_datetime(
+            2026, 12, 26, 10, 0, 0
+        )));
+        assert!(!is_within_krx_order_window(kst_datetime(
+            2026, 12, 27, 10, 0, 0
+        )));
+        assert_eq!(
+            TickOutcome::OutsideMarketHours.as_str(),
+            "OUTSIDE_MARKET_HOURS"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_tick_outside_order_window_refreshes_balance_without_claiming() {
+        for (hour, minute) in [(1, 15), (15, 20)] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let bound = fingerprint("50123456");
+            let broker = MockBroker::new_default();
+            let store = FakeStore::new(
+                control_row(false, Some(bound)),
+                vec![approved_intent(test_date())],
+            );
+            let worker = make_worker_at(
+                broker.clone(),
+                store.clone(),
+                temp.path().join("missing.kill"),
+                "50123456",
+                kst_datetime(2026, 12, 23, hour, minute, 0),
+            );
+
+            let outcome = worker.run_tick().await.expect("tick");
+            assert_eq!(outcome, TickOutcome::OutsideMarketHours);
+
+            let snapshots = store.snapshots();
+            assert_eq!(snapshots.len(), 1);
+            assert_eq!(snapshots[0].read_state, "current");
+            assert!(
+                broker
+                    .requests()
+                    .iter()
+                    .any(|request| { request.path == VtsChannel::InquireBalance.path() })
+            );
+            assert!(broker.order_posts().is_empty());
+            let intent = store.single_intent();
+            assert_eq!(intent.status, "APPROVED");
+            assert!(intent.claimed_at.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tick_after_close_still_reconciles_active_and_unknown_locked_intents() {
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let bound = fingerprint("50123456");
+            let broker = MockBroker::new_default();
+            broker.set_daily_orders(vec![daily_order_row(
+                "0000000001",
+                "114260",
+                "01",
+                500,
+                10_000,
+                0,
+                500,
+                0,
+                0,
+                "20261223",
+            )]);
+            let mut intent = approved_intent(test_date());
+            intent.status = "SELLING".to_owned();
+            intent.claimed_at = Some(Utc::now());
+            let intent_id = intent.intent_id;
+            let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+            let sell_leg = store
+                .insert_leg(&NewVtsOrderLeg {
+                    leg_id: Uuid::new_v4(),
+                    intent_id,
+                    sequence_no: 0,
+                    side: OrderSide::Sell,
+                    symbol: "114260".to_owned(),
+                    planned_qty: 500,
+                    limit_price_krw: 10_000,
+                })
+                .await
+                .expect("sell leg");
+            let mut update = LegExecutionUpdate::from_leg(&sell_leg);
+            update.state = "OPEN".to_owned();
+            update.broker_order_date = Some(test_date());
+            update.broker_branch_no = Some("00950".to_owned());
+            update.broker_order_no = Some("0000000001".to_owned());
+            update.broker_order_time = Some("090000".to_owned());
+            store
+                .update_leg_execution(sell_leg.leg_id, &update)
+                .await
+                .expect("open sell leg");
+
+            let worker = make_worker_at(
+                broker.clone(),
+                store.clone(),
+                temp.path().join("missing.kill"),
+                "50123456",
+                kst_datetime(2026, 12, 23, 15, 25, 0),
+            );
+            let outcome = worker.run_tick().await.expect("tick");
+            assert_eq!(outcome, TickOutcome::Active);
+            assert!(broker.order_posts().is_empty());
+            assert_eq!(store.single_intent().status, "SELLING");
+            assert_eq!(store.snapshots().len(), 1);
+        }
+
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let bound = fingerprint("50123456");
+            let broker = MockBroker::new_default();
+            broker.set_daily_orders(vec![daily_order_row(
+                "0000000002",
+                "069500",
+                "02",
+                1_000,
+                10_000,
+                0,
+                1_000,
+                0,
+                0,
+                "20261223",
+            )]);
+            let mut intent = approved_intent(test_date());
+            intent.status = "BUYING".to_owned();
+            intent.claimed_at = Some(Utc::now());
+            let intent_id = intent.intent_id;
+            let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+            let buy_leg = store
+                .insert_leg(&NewVtsOrderLeg {
+                    leg_id: Uuid::new_v4(),
+                    intent_id,
+                    sequence_no: 0,
+                    side: OrderSide::Buy,
+                    symbol: "069500".to_owned(),
+                    planned_qty: 1_000,
+                    limit_price_krw: 10_000,
+                })
+                .await
+                .expect("buy leg");
+            let mut update = LegExecutionUpdate::from_leg(&buy_leg);
+            update.state = "OPEN".to_owned();
+            update.broker_order_date = Some(test_date());
+            update.broker_branch_no = Some("00950".to_owned());
+            update.broker_order_no = Some("0000000002".to_owned());
+            update.broker_order_time = Some("090000".to_owned());
+            store
+                .update_leg_execution(buy_leg.leg_id, &update)
+                .await
+                .expect("open buy leg");
+
+            let worker = make_worker_at(
+                broker.clone(),
+                store.clone(),
+                temp.path().join("missing.kill"),
+                "50123456",
+                kst_datetime(2026, 12, 23, 15, 25, 0),
+            );
+            let outcome = worker.run_tick().await.expect("tick");
+            assert_eq!(outcome, TickOutcome::Active);
+            assert!(broker.order_posts().is_empty());
+            assert_eq!(store.single_intent().status, "BUYING");
+            assert_eq!(store.snapshots().len(), 1);
+        }
+
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let bound = fingerprint("50123456");
+            let broker = MockBroker::new_default();
+            broker.set_daily_orders(vec![daily_order_row(
+                "0000000001",
+                "114260",
+                "01",
+                500,
+                10_000,
+                500,
+                0,
+                0,
+                0,
+                "20261223",
+            )]);
+            let mut intent = approved_intent(test_date());
+            intent.status = "UNKNOWN_LOCKED".to_owned();
+            intent.claimed_at = Some(Utc::now());
+            let intent_id = intent.intent_id;
+            let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+            let sell_leg = store
+                .insert_leg(&NewVtsOrderLeg {
+                    leg_id: Uuid::new_v4(),
+                    intent_id,
+                    sequence_no: 0,
+                    side: OrderSide::Sell,
+                    symbol: "114260".to_owned(),
+                    planned_qty: 500,
+                    limit_price_krw: 10_000,
+                })
+                .await
+                .expect("sell leg");
+            store
+                .insert_leg(&NewVtsOrderLeg {
+                    leg_id: Uuid::new_v4(),
+                    intent_id,
+                    sequence_no: 1,
+                    side: OrderSide::Buy,
+                    symbol: "069500".to_owned(),
+                    planned_qty: 1_000,
+                    limit_price_krw: 10_000,
+                })
+                .await
+                .expect("buy leg");
+            let mut unknown_update = LegExecutionUpdate::from_leg(&sell_leg);
+            unknown_update.state = "UNKNOWN".to_owned();
+            unknown_update.reconciliation_state = "unresolved".to_owned();
+            unknown_update.error_code = Some("SUBMISSION_AMBIGUOUS".to_owned());
+            store
+                .update_leg_execution(sell_leg.leg_id, &unknown_update)
+                .await
+                .expect("lock unknown");
+
+            let worker = make_worker_at(
+                broker.clone(),
+                store.clone(),
+                temp.path().join("missing.kill"),
+                "50123456",
+                kst_datetime(2026, 12, 23, 15, 25, 0),
+            );
+            let outcome = worker.run_tick().await.expect("tick");
+            assert_eq!(outcome, TickOutcome::Reconciled);
+            assert!(broker.order_posts().is_empty());
+            assert_eq!(store.snapshots().len(), 1);
+            let legs = store.legs();
+            assert_eq!(legs[0].state, "FILLED");
+            assert_eq!(legs[0].reconciliation_state, "reconciled");
+            assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
+            let intent = store.single_intent();
+            assert_eq!(intent.status, "HALTED");
+            assert_eq!(
+                intent.error_code.as_deref(),
+                Some("RECONCILED_MANUAL_REVIEW")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tick_after_close_halts_pending_buy_after_sell_fills() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_daily_orders(vec![filled_daily_order(
+            "0000000001",
+            "114260",
+            "01",
+            500,
+            10_000,
+            "20261223",
+        )]);
+        let mut intent = approved_intent(test_date());
+        intent.status = "SELLING".to_owned();
+        intent.claimed_at = Some(Utc::now());
+        let intent_id = intent.intent_id;
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+        let sell_leg = store
+            .insert_leg(&NewVtsOrderLeg {
+                leg_id: Uuid::new_v4(),
+                intent_id,
+                sequence_no: 0,
+                side: OrderSide::Sell,
+                symbol: "114260".to_owned(),
+                planned_qty: 500,
+                limit_price_krw: 10_000,
+            })
+            .await
+            .expect("sell leg");
+        store
+            .insert_leg(&NewVtsOrderLeg {
+                leg_id: Uuid::new_v4(),
+                intent_id,
+                sequence_no: 1,
+                side: OrderSide::Buy,
+                symbol: "069500".to_owned(),
+                planned_qty: 1_000,
+                limit_price_krw: 10_000,
+            })
+            .await
+            .expect("buy leg");
+        let mut update = LegExecutionUpdate::from_leg(&sell_leg);
+        update.state = "OPEN".to_owned();
+        update.broker_order_date = Some(test_date());
+        update.broker_branch_no = Some("00950".to_owned());
+        update.broker_order_no = Some("0000000001".to_owned());
+        update.broker_order_time = Some("090000".to_owned());
+        store
+            .update_leg_execution(sell_leg.leg_id, &update)
+            .await
+            .expect("open sell leg");
+
+        let worker = make_worker_at(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+            kst_datetime(2026, 12, 23, 15, 25, 0),
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Halted);
+        assert!(broker.order_posts().is_empty());
+
+        let legs = store.legs();
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].state, "FILLED");
+        assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "HALTED");
+        assert_eq!(intent.error_code.as_deref(), Some("OUTSIDE_MARKET_HOURS"));
+        assert!(intent.completed_at.is_some());
+        assert!(
+            store
+                .intent_status_history()
+                .iter()
+                .all(
+                    |(recorded_intent, transition)| *recorded_intent != intent_id
+                        || transition.as_str() != "BUYING"
+                )
+        );
+    }
+
+    #[tokio::test]
+    async fn run_tick_after_close_halts_pending_sell_without_submitting() {
+        for status in ["CLAIMED", "SELLING"] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let bound = fingerprint("50123456");
+            let broker = MockBroker::new_default();
+            let mut intent = approved_intent(test_date());
+            intent.status = status.to_owned();
+            intent.claimed_at = Some(Utc::now());
+            let intent_id = intent.intent_id;
+            let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+            store
+                .insert_leg(&NewVtsOrderLeg {
+                    leg_id: Uuid::new_v4(),
+                    intent_id,
+                    sequence_no: 0,
+                    side: OrderSide::Sell,
+                    symbol: "114260".to_owned(),
+                    planned_qty: 500,
+                    limit_price_krw: 10_000,
+                })
+                .await
+                .expect("sell leg");
+            store
+                .insert_leg(&NewVtsOrderLeg {
+                    leg_id: Uuid::new_v4(),
+                    intent_id,
+                    sequence_no: 1,
+                    side: OrderSide::Buy,
+                    symbol: "069500".to_owned(),
+                    planned_qty: 1_000,
+                    limit_price_krw: 10_000,
+                })
+                .await
+                .expect("buy leg");
+
+            let worker = make_worker_at(
+                broker.clone(),
+                store.clone(),
+                temp.path().join("missing.kill"),
+                "50123456",
+                kst_datetime(2026, 12, 23, 15, 25, 0),
+            );
+            let outcome = worker.run_tick().await.expect("tick");
+            assert_eq!(outcome, TickOutcome::Halted);
+            assert!(broker.order_posts().is_empty());
+
+            let legs = store.legs();
+            assert_eq!(legs.len(), 2);
+            assert!(legs.iter().all(|leg| leg.state == "SKIPPED_SELL_HALT"));
+            let intent = store.single_intent();
+            assert_eq!(intent.status, "HALTED");
+            assert_eq!(intent.error_code.as_deref(), Some("OUTSIDE_MARKET_HOURS"));
+            assert!(intent.completed_at.is_some());
+            assert!(
+                store
+                    .intent_status_history()
+                    .iter()
+                    .all(
+                        |(recorded_intent, transition)| *recorded_intent != intent_id
+                            || transition.as_str() != "SELLING"
+                    )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tick_at_market_open_claims_and_executes_approved_intent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        let store = FakeStore::new(
+            control_row(false, Some(bound)),
+            vec![approved_intent(test_date())],
+        );
+        let worker = make_worker_at(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+            kst_datetime(2026, 12, 23, 9, 0, 0),
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Completed);
+        assert_eq!(broker.order_posts().len(), 2);
+        assert_eq!(store.single_intent().status, "COMPLETED");
     }
 }
