@@ -1238,14 +1238,13 @@ mod tests {
         }
     }
 
+    type FakeHandler =
+        dyn Fn(&RecordedRequest, usize) -> Result<VtsHttpResponse, VtsTransportError> + Send + Sync;
+
     struct FakeTransport {
         requests: Mutex<Vec<RecordedRequest>>,
         calls: AtomicUsize,
-        handler: Arc<
-            dyn Fn(&RecordedRequest, usize) -> Result<VtsHttpResponse, VtsTransportError>
-                + Send
-                + Sync,
-        >,
+        handler: Arc<FakeHandler>,
     }
 
     impl FakeTransport {
