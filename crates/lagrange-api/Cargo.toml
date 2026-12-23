@@ -1,0 +1,18 @@
+[package]
+name = "lagrange-api"
+description = "Axum HTTP API and single-Owner local Argon2id/TOTP session authority (no KIS client, no VTS credentials)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+lagrange-core = { path = "../lagrange-core" }
+lagrange-store = { path = "../lagrange-store" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
