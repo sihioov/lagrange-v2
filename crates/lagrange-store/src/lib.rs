@@ -1,3 +1,4 @@
+pub mod db;
 pub mod parquet;
 pub mod raw;
 

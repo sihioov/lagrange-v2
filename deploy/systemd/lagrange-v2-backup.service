@@ -1,0 +1,15 @@
+[Unit]
+Description=Lagrange v2 nightly two-tier encrypted backup
+Documentation=file:///opt/lagrange-v2/docs/architecture/2026-12-23-rust-web-v2-architecture.md
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/lagrange-v2/deploy
+Environment=COMPOSE_PARALLEL_LIMIT=1
+# Optional host overrides (BACKUP_ROOT, BACKUP_PASSPHRASE_FILE, ...).
+EnvironmentFile=-/etc/lagrange-v2/backup.env
+ExecStart=/opt/lagrange-v2/deploy/scripts/nightly-backup.sh
+TimeoutStartSec=2h

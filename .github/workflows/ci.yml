@@ -39,3 +39,95 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  web-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install, typecheck, test, and build Vite SPA
+        working-directory: apps/web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Validate deployment shell scripts
+        run: |
+          bash -n deploy/scripts/nightly-backup.sh
+          bash -n deploy/scripts/bootstrap-db-roles.sh
+
+  pg-role-contract:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres@sha256:3a82e1f56c8f0f5616a11103ac3d47e632c3938698946a7ad26da0df1334744a
+        env:
+          POSTGRES_DB: lagrange_v2
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_super_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d lagrange_v2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify 0001_init.sql and 3-role least-privilege boundaries
+        run: |
+          set -euo pipefail
+          PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -v ON_ERROR_STOP=1 -U postgres -d lagrange_v2 <<'SQL'
+          CREATE ROLE migrator LOGIN PASSWORD 'migrator_pw';
+          CREATE ROLE app LOGIN PASSWORD 'app_pw';
+          CREATE ROLE vts_executor LOGIN PASSWORD 'vts_pw';
+          GRANT ALL ON SCHEMA public TO migrator;
+          SQL
+
+          PGHOST=127.0.0.1 PGPASSWORD=migrator_pw psql -v ON_ERROR_STOP=1 -U migrator -d lagrange_v2 \
+            -f crates/lagrange-store/migrations/0001_init.sql
+
+          TABLE_COUNT=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'" -U postgres -d lagrange_v2)
+          [ "$TABLE_COUNT" -eq 14 ]
+
+          PGHOST=127.0.0.1 PGPASSWORD=app_pw psql -v ON_ERROR_STOP=1 -U app -d lagrange_v2 <<'SQL'
+          INSERT INTO audit_events (category, action, outcome) VALUES ('AUTH', 'LOGIN_OK', 'OK');
+          INSERT INTO vts_order_intents (
+            publication_id, strategy_id, as_of, execution_date,
+            target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps
+          ) VALUES (
+            gen_random_uuid(), 'inverse_volatility', '2026-12-22', '2026-12-23',
+            'sha256:' || repeat('a', 64), '[]'::jsonb, 'prior_close', 0
+          );
+          UPDATE vts_order_intents SET cancel_requested = true;
+          SELECT leg_id, intent_id, sequence_no, side, symbol, planned_qty, limit_price_krw,
+                 filled_qty, avg_fill_price_krw, cancelled_qty, remaining_qty, rejected_qty,
+                 state, reconciliation_state, error_code, updated_at
+          FROM vts_order_legs;
+          SQL
+
+          ! PGHOST=127.0.0.1 PGPASSWORD=app_pw psql -v ON_ERROR_STOP=1 -U app -d lagrange_v2 -c "UPDATE audit_events SET outcome='FAILED';" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=app_pw psql -v ON_ERROR_STOP=1 -U app -d lagrange_v2 -c "DELETE FROM audit_events;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=app_pw psql -v ON_ERROR_STOP=1 -U app -d lagrange_v2 -c "SELECT broker_order_no FROM vts_order_legs;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=app_pw psql -v ON_ERROR_STOP=1 -U app -d lagrange_v2 -c "UPDATE vts_order_intents SET status='COMPLETED';" 2>/dev/null
+
+          PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 <<'SQL'
+          SELECT kill_switch FROM vts_control;
+          UPDATE vts_control SET account_fingerprint = 'sha256:' || repeat('b', 64), updated_at = now() WHERE id = 1;
+          UPDATE vts_order_intents SET status = 'CLAIMED', claimed_at = now();
+          INSERT INTO vts_order_legs (intent_id, sequence_no, side, symbol, planned_qty, limit_price_krw)
+            SELECT intent_id, 0, 'SELL', '069500', 10, 35000 FROM vts_order_intents LIMIT 1;
+          UPDATE vts_order_legs SET state = 'OPEN', broker_order_date = '2026-12-23', broker_branch_no = '91252', broker_order_no = '0000123456', broker_order_time = '090500';
+          SQL
+
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "SELECT * FROM owner_sessions;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "SELECT * FROM etf11_publications;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "UPDATE vts_control SET kill_switch = false;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "UPDATE vts_order_legs SET planned_qty = 999;" 2>/dev/null

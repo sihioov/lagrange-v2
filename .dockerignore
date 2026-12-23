@@ -1,0 +1,18 @@
+# Keep local build artifacts, git metadata, node_modules, and secrets out of
+# Docker build contexts for deploy/Dockerfile and deploy/nginx/Dockerfile.
+.git
+.github
+.audit
+target
+**/target
+apps/web/node_modules
+apps/web/dist
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.sqlite3
+*.sqlite3-*
+*.log
+docs/

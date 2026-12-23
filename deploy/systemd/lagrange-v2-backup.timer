@@ -1,0 +1,12 @@
+[Unit]
+Description=Lagrange v2 nightly two-tier backup (02:15 KST)
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 Asia/Seoul
+RandomizedDelaySec=15m
+Persistent=true
+AccuracySec=1min
+Unit=lagrange-v2-backup.service
+
+[Install]
+WantedBy=timers.target

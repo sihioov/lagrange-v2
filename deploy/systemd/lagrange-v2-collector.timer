@@ -1,0 +1,11 @@
+[Unit]
+Description=Lagrange v2 weekday EOD catch-up collector (16:45 KST)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:45:00 Asia/Seoul
+Persistent=true
+AccuracySec=1min
+Unit=lagrange-v2-collector.service
+
+[Install]
+WantedBy=timers.target

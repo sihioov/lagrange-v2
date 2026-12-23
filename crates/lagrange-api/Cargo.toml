@@ -6,13 +6,27 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+argon2.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+hmac.workspace = true
 lagrange-core = { path = "../lagrange-core" }
 lagrange-store = { path = "../lagrange-store" }
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower-http.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }

@@ -1,3 +1,234 @@
-fn main() {
-    println!("lagrange-collector v2 scaffold");
+//! `lagrange-collector`: one-shot idempotent EOD catch-up collector.
+
+pub mod catchup;
+pub mod kis_read;
+
+use std::env;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use lagrange_core::domain::{InstrumentId, Secret, TradingDate};
+use lagrange_store::db::{DbError, PgAppRepo};
+use lagrange_store::parquet::{ReadOnlyDataRoot, StoreError, WritableDataRoot};
+use lagrange_store::raw::ManifestAuditReport;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use thiserror::Error;
+
+use crate::catchup::{CatchUpRequest, CatchUpScope, run_catchup, run_correct_generation};
+use crate::kis_read::{KisReadClient, ReqwestTransport};
+
+#[derive(Debug, Parser)]
+#[command(name = "lagrange-collector", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    #[command(name = "catch-up")]
+    CatchUp {
+        #[arg(long, value_enum, default_value_t = ScopeArg::All)]
+        scope: ScopeArg,
+        #[arg(long)]
+        as_of: Option<TradingDate>,
+    },
+    #[command(name = "correct-generation")]
+    CorrectGeneration {
+        #[arg(long)]
+        symbol: String,
+        #[arg(long)]
+        as_of: Option<TradingDate>,
+    },
+    #[command(name = "verify-manifest")]
+    VerifyManifest {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, default_value = "kis")]
+        provider: String,
+        #[arg(long, default_value = "kr")]
+        market: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ScopeArg {
+    #[value(name = "all")]
+    All,
+    #[value(name = "etf11")]
+    Etf11,
+    #[value(name = "stock-v2")]
+    StockV2,
+}
+
+impl From<ScopeArg> for CatchUpScope {
+    fn from(value: ScopeArg) -> Self {
+        match value {
+            ScopeArg::All => Self::All,
+            ScopeArg::Etf11 => Self::Etf11,
+            ScopeArg::StockV2 => Self::StockV2,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+enum CliError {
+    #[error("invalid symbol argument")]
+    InvalidSymbol,
+    #[error("missing required environment variable {0}")]
+    MissingEnv(&'static str),
+    #[error("secret file for {0} is not readable")]
+    SecretUnreadable(&'static str),
+    #[error("secret file for {0} is invalid")]
+    InvalidSecret(&'static str),
+    #[error("http transport initialization failed")]
+    Transport,
+    #[error("database connection failed")]
+    DatabaseConnect,
+    #[error("database operation failed")]
+    Database,
+    #[error("stock symbol is not registered")]
+    StockNotRegistered,
+    #[error(transparent)]
+    Catchup(#[from] catchup::CatchupError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if let Err(error) = run(cli).await {
+        eprintln!("lagrange-collector: {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), CliError> {
+    match cli.command {
+        Command::CatchUp { scope, as_of } => {
+            let app_key = read_secret_from_env("KIS_READ_APP_KEY_FILE")?;
+            let app_secret = read_secret_from_env("KIS_READ_APP_SECRET_FILE")?;
+            let transport = ReqwestTransport::new().map_err(|_| CliError::Transport)?;
+            let client = KisReadClient::new(transport, app_key, app_secret);
+            let repo = connect_repo().await?;
+            let root = WritableDataRoot::open(data_root())?;
+            let summary = run_catchup(
+                &root,
+                &repo,
+                &client,
+                CatchUpRequest::new(scope.into(), as_of),
+            )
+            .await?;
+            println!(
+                "catch-up scope={} as_of={} etf11_publications={} stock_v2_snapshot_published={} isolated={} kis_get_count={}",
+                summary.scope,
+                summary
+                    .as_of
+                    .map(|date| date.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                summary.etf11_publications,
+                summary.stock_v2_snapshot_published,
+                summary.isolated_symbols.join(","),
+                summary.kis_get_count
+            );
+            Ok(())
+        }
+        Command::CorrectGeneration { symbol, as_of } => {
+            let instrument =
+                InstrumentId::from_krx_symbol(&symbol).map_err(|_| CliError::InvalidSymbol)?;
+            let repo = connect_repo().await?;
+            let root = WritableDataRoot::open(data_root())?;
+            let universe = repo
+                .list_stock_universe()
+                .await
+                .map_err(|_| CliError::Database)?;
+            let current = universe
+                .into_iter()
+                .find(|row| row.instrument_id == instrument.canonical())
+                .ok_or(CliError::StockNotRegistered)?;
+            let generation = u64::try_from(current.generation).map_err(|_| CliError::Database)?;
+            let mut rows =
+                catchup::read_stock_v2_curated_rows(&root.as_read_only(), &instrument, generation)?;
+            if let Some(cutoff) = as_of {
+                rows.retain(|row| row.trading_date <= cutoff);
+            }
+            if rows.is_empty() {
+                return Err(CliError::Catchup(catchup::CatchupError::MissingData(
+                    "correct_generation_bars",
+                )));
+            }
+            let updated = run_correct_generation(&root, &repo, &instrument, &rows).await?;
+            println!(
+                "correct-generation symbol={} generation={} state={} isolated={}",
+                updated.instrument_id,
+                updated.generation,
+                updated.state,
+                updated.isolated_from_signals
+            );
+            Ok(())
+        }
+        Command::VerifyManifest {
+            root,
+            provider,
+            market,
+        } => {
+            let reader = ReadOnlyDataRoot::open(root)?;
+            let report = reader.verify_raw_manifest(&provider, &market)?;
+            print_manifest_report(&report);
+            Ok(())
+        }
+    }
+}
+
+fn print_manifest_report(report: &ManifestAuditReport) {
+    println!(
+        "verify-manifest provider={} market={} entries={} files={} bytes={} manifest_sha256={}",
+        report.provider,
+        report.market,
+        report.entries_verified,
+        report.files_verified,
+        report.total_bytes,
+        report.manifest_sha256
+    );
+}
+
+fn data_root() -> PathBuf {
+    PathBuf::from(env::var("DATA_ROOT").unwrap_or_else(|_| "/var/lib/lagrange/data".to_owned()))
+}
+
+fn read_secret_from_env(variable: &'static str) -> Result<Secret<String>, CliError> {
+    let path = env::var(variable).map_err(|_| CliError::MissingEnv(variable))?;
+    let bytes = std::fs::read(&path).map_err(|_| CliError::SecretUnreadable(variable))?;
+    let text = String::from_utf8(bytes).map_err(|_| CliError::SecretUnreadable(variable))?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(CliError::InvalidSecret(variable));
+    }
+    Ok(Secret::new(trimmed.to_owned()))
+}
+
+async fn connect_repo() -> Result<PgAppRepo, CliError> {
+    let password = read_secret_from_env("DB_PASSWORD_FILE")?;
+    let host = env::var("DB_HOST").unwrap_or_else(|_| "postgres".to_owned());
+    let port = env::var("DB_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(5432);
+    let database = env::var("DB_NAME").unwrap_or_else(|_| "lagrange_v2".to_owned());
+    let username = env::var("DB_USER").unwrap_or_else(|_| "app".to_owned());
+    let options = PgConnectOptions::new()
+        .host(&host)
+        .port(port)
+        .database(&database)
+        .username(&username)
+        .password(password.expose());
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .map_err(|_| CliError::DatabaseConnect)?;
+    Ok(PgAppRepo::new(pool))
 }
