@@ -1083,14 +1083,14 @@ mod tests {
     fn weight_map(entries: &[(&str, u32)]) -> BTreeMap<InstrumentId, u32> {
         entries
             .iter()
-            .map(|(symbol, weight)| (instrument(*symbol), *weight))
+            .map(|(symbol, weight)| (instrument(symbol), *weight))
             .collect()
     }
 
     fn price_map(entries: &[(&str, &str)]) -> BTreeMap<InstrumentId, FixedPoint> {
         entries
             .iter()
-            .map(|(symbol, value)| (instrument(*symbol), FixedPoint::parse(*value).unwrap()))
+            .map(|(symbol, value)| (instrument(symbol), FixedPoint::parse(value).unwrap()))
             .collect()
     }
 
@@ -1201,11 +1201,13 @@ mod tests {
         assert_eq!(zero_qty, FixedPoint::ZERO);
     }
 
-    fn build_sell_halt_scenario() -> (
+    type SellHaltScenario = (
         BTreeMap<TradingDate, BTreeMap<InstrumentId, DailyBar>>,
         BTreeMap<TradingDate, PlannedTarget>,
         Vec<TradingDate>,
-    ) {
+    );
+
+    fn build_sell_halt_scenario() -> SellHaltScenario {
         let d0 = date("2026-01-02");
         let d1 = date("2026-01-05");
         let d2 = date("2026-01-06");

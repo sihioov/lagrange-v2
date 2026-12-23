@@ -1025,7 +1025,7 @@ mod tests {
         for offset in 61..=80 {
             drawdown_series.push(100 - (((offset - 60) * 16) / 20));
         }
-        drawdown_series.extend(std::iter::repeat(84i64).take(20));
+        drawdown_series.extend(std::iter::repeat_n(84i64, 20));
         for offset in 101..=120 {
             drawdown_series.push(84 + (((offset - 100) * 6) / 20));
         }

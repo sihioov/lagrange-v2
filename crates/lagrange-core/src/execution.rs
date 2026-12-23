@@ -1644,7 +1644,8 @@ mod tests {
             session_open_krw: Some(fixed(10_000)),
         };
         let opens = BTreeMap::new();
-        let reconciliation = reconcile_live_journal(&sheet, &[buy_fill.clone()], &opens).unwrap();
+        let reconciliation =
+            reconcile_live_journal(&sheet, std::slice::from_ref(&buy_fill), &opens).unwrap();
         assert_eq!(reconciliation.unfilled_sell_count, 1);
         assert!(reconciliation.sell_phase_incomplete);
         assert!(reconciliation.buy_while_sell_incomplete_violation);
