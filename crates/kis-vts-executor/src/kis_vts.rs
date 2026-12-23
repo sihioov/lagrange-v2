@@ -292,7 +292,7 @@ impl VtsHttpTransport for ReqwestVtsTransport {
         if !request.body.expose().is_empty() {
             builder = builder.body(request.body.expose().clone());
         }
-        let response = builder
+        let mut response = builder
             .send()
             .await
             .map_err(|_| VtsTransportError::RequestFailed)?;
@@ -308,13 +308,16 @@ impl VtsHttpTransport for ReqwestVtsTransport {
         if content_length.is_some_and(|len| len > MAX_RESPONSE_BYTES as u64) {
             return Err(VtsTransportError::ResponseTooLarge);
         }
-        let body = response
-            .bytes()
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
             .map_err(|_| VtsTransportError::BodyReadFailed)?
-            .to_vec();
-        if body.len() > MAX_RESPONSE_BYTES {
-            return Err(VtsTransportError::ResponseTooLarge);
+        {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(VtsTransportError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
         }
         Ok(VtsHttpResponse {
             status,
@@ -562,10 +565,14 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
                     .as_u64()
                     .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
             })
-            .unwrap_or(DEFAULT_TOKEN_TTL_SECS);
+            .unwrap_or(DEFAULT_TOKEN_TTL_SECS)
+            .min(86_400);
+        let expires_at = tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(ttl_secs))
+            .ok_or(VtsClientError::TokenMalformed)?;
         let issued = CachedToken {
             access_token: Secret::new(access_token.to_owned()),
-            expires_at: tokio::time::Instant::now() + Duration::from_secs(ttl_secs),
+            expires_at,
         };
         let token = issued.access_token.clone();
         *guard = Some(issued);
@@ -709,6 +716,9 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
                 });
             }
 
+            // Only "D"/"E" terminate and "M" continues; VTS balance/history
+            // emits "F", which fails closed here (matching
+            // `lagrange-vts/vts/kis.py`) instead of silently truncating pages.
             match tr_cont.as_str() {
                 "D" | "E" => break,
                 "M" => {
@@ -828,6 +838,9 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
                 let row = row.as_object().ok_or(VtsClientError::MalformedResponse)?;
                 records.push(parse_broker_order_row(row)?);
             }
+            // Only "D"/"E" terminate and "M" continues; VTS balance/history
+            // emits "F", which fails closed here (matching
+            // `lagrange-vts/vts/kis.py`) instead of silently truncating pages.
             match tr_cont.as_str() {
                 "D" | "E" => break,
                 "M" => {
@@ -900,7 +913,9 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
             .send(request)
             .await
             .map_err(|_| VtsClientError::AmbiguousSubmission)?;
-        if !(200..300).contains(&response.status) {
+        let is_success = (200..300).contains(&response.status);
+        let is_client_error = (400..500).contains(&response.status);
+        if !is_success && !is_client_error {
             return Err(VtsClientError::AmbiguousSubmission);
         }
         let document: Value = serde_json::from_slice(&response.body)
@@ -908,9 +923,13 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
         let object = document
             .as_object()
             .ok_or(VtsClientError::AmbiguousSubmission)?;
-        if let Some(rt_cd) = object.get("rt_cd").and_then(Value::as_str)
+        let rt_cd = object.get("rt_cd").and_then(Value::as_str);
+        if let Some(rt_cd) = rt_cd
             && rt_cd != "0"
         {
+            return Err(VtsClientError::BrokerRejected);
+        }
+        if !is_success || rt_cd.is_none() {
             return Err(VtsClientError::AmbiguousSubmission);
         }
         let output = object_field(object, "output").ok_or(VtsClientError::AmbiguousSubmission)?;
@@ -958,9 +977,11 @@ fn parse_document(response: &VtsHttpResponse) -> Result<Value, VtsClientError> {
     let object = document
         .as_object()
         .ok_or(VtsClientError::MalformedResponse)?;
-    if let Some(rt_cd) = object.get("rt_cd").and_then(Value::as_str)
-        && rt_cd != "0"
-    {
+    let rt_cd = object
+        .get("rt_cd")
+        .and_then(Value::as_str)
+        .ok_or(VtsClientError::MalformedResponse)?;
+    if rt_cd != "0" {
         return Err(VtsClientError::BrokerRejected);
     }
     Ok(document)
@@ -1114,19 +1135,25 @@ fn parse_broker_order_row(row: &Map<String, Value>) -> Result<BrokerOrderRecord,
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => {
             let trimmed = text.trim();
-            if trimmed.is_empty() || parse_int_text(trimmed) == Some(0) {
+            if trimmed.is_empty() {
                 None
-            } else if is_decimal_text(trimmed) {
-                Some(trimmed.to_owned())
-            } else {
+            } else if !is_decimal_text(trimmed) {
                 return Err(VtsClientError::MalformedResponse);
+            } else if parse_int_text(trimmed) == Some(0) {
+                None
+            } else {
+                Some(trimmed.to_owned())
             }
         }
         Some(Value::Number(number)) => {
-            if number.as_i64() == Some(0) {
+            let text = number.to_string();
+            let trimmed = text.trim();
+            if !is_decimal_text(trimmed) {
+                return Err(VtsClientError::MalformedResponse);
+            } else if parse_int_text(trimmed) == Some(0) {
                 None
             } else {
-                Some(number.to_string())
+                Some(trimmed.to_owned())
             }
         }
         Some(_) => return Err(VtsClientError::MalformedResponse),
@@ -1154,9 +1181,22 @@ fn parse_broker_order_row(row: &Map<String, Value>) -> Result<BrokerOrderRecord,
 fn is_decimal_text(text: &str) -> bool {
     let mut seen_dot = false;
     let mut seen_digit = false;
+    let mut integer_digits = 0usize;
+    let mut fractional_digits = 0usize;
     for byte in text.bytes() {
         if byte.is_ascii_digit() {
             seen_digit = true;
+            if seen_dot {
+                fractional_digits += 1;
+                if fractional_digits > 4 {
+                    return false;
+                }
+            } else {
+                integer_digits += 1;
+                if integer_digits > 14 {
+                    return false;
+                }
+            }
         } else if byte == b'.' && !seen_dot {
             seen_dot = true;
         } else {
@@ -1632,6 +1672,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_rt_cd_fails_closed_in_parse_document() {
+        let transport = FakeTransport::new(|request, _| {
+            if request.path == KIS_VTS_TOKEN_PATH {
+                return Ok(token_response());
+            }
+            Ok(json_response(
+                serde_json::json!({
+                    "output1": [],
+                    "output2": [{"nass_amt": "1000000", "dnca_tot_amt": "0"}]
+                }),
+                Some("D"),
+            ))
+        });
+        let client = client_with(transport);
+        let error = client
+            .inquire_balance()
+            .await
+            .expect_err("missing rt_cd fails closed");
+        assert_eq!(error, VtsClientError::MalformedResponse);
+
+        let non_string = VtsHttpResponse {
+            status: 200,
+            headers: vec![("tr_cont".to_owned(), "D".to_owned())],
+            body: serde_json::json!({
+                "rt_cd": 0,
+                "output1": [],
+                "output2": [{"nass_amt": "1000000", "dnca_tot_amt": "0"}]
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        assert_eq!(
+            parse_document(&non_string),
+            Err(VtsClientError::MalformedResponse)
+        );
+    }
+
+    #[tokio::test]
+    async fn avg_prvs_rejects_negative_and_numeric_overflow_values() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 23).expect("date");
+        let invalid_values = [
+            serde_json::json!("-1.0000"),
+            serde_json::json!("-0.0001"),
+            serde_json::json!("123456789012345"),
+            serde_json::json!("12345.12345"),
+            serde_json::json!(-100),
+            serde_json::json!(123456789012345_i64),
+        ];
+        for invalid in invalid_values {
+            let body = serde_json::json!({
+                "rt_cd": "0",
+                "output1": [{
+                    "ord_dt": "20261223",
+                    "ord_gno_brno": "00950",
+                    "odno": "0000012345",
+                    "ord_tmd": "090102",
+                    "pdno": "114260",
+                    "sll_buy_dvsn_cd": "01",
+                    "ord_qty": "500",
+                    "ord_unpr": "10000",
+                    "tot_ccld_qty": "500",
+                    "avg_prvs": invalid,
+                    "rmn_qty": "0",
+                    "cncl_cfrm_qty": "0",
+                    "rjct_qty": "0"
+                }]
+            });
+            let transport = FakeTransport::new(move |request, _| {
+                if request.path == KIS_VTS_TOKEN_PATH {
+                    return Ok(token_response());
+                }
+                Ok(json_response(body.clone(), Some("D")))
+            });
+            let client = client_with(transport);
+            let error = client
+                .inquire_daily_orders(date, date, None, None)
+                .await
+                .expect_err("invalid avg_prvs rejected");
+            assert_eq!(error, VtsClientError::MalformedResponse);
+        }
+    }
+
+    #[tokio::test]
+    async fn token_expires_in_overflow_is_clamped_without_panicking() {
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&token_calls);
+        let huge_ttl = u64::MAX;
+        let transport = FakeTransport::new(move |request, _| {
+            if request.path == KIS_VTS_TOKEN_PATH {
+                counter.fetch_add(1, Ordering::Relaxed);
+                return Ok(json_response(
+                    serde_json::json!({
+                        "access_token": "fixture-token-secret",
+                        "expires_in": huge_ttl
+                    }),
+                    None,
+                ));
+            }
+            Ok(json_response(
+                serde_json::json!({
+                    "rt_cd": "0",
+                    "output1": [],
+                    "output2": [{"nass_amt": "1000000", "dnca_tot_amt": "0"}]
+                }),
+                Some("D"),
+            ))
+        });
+        let client = client_with(transport);
+        let first = client.inquire_balance().await.expect("balance");
+        let second = client.inquire_balance().await.expect("balance");
+        assert_eq!(first.nass_amt, 1_000_000);
+        assert_eq!(second.nass_amt, 1_000_000);
+        assert_eq!(token_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn submit_order_success_and_ambiguous_failures() {
         let transport = FakeTransport::new(|request, _| {
             if request.path == KIS_VTS_TOKEN_PATH {
@@ -1701,6 +1857,72 @@ mod tests {
             .submit_order(OrderSide::Buy, "069500", 1, 10_000, date)
             .await
             .expect_err("ambiguous");
+        assert!(matches!(err, VtsClientError::AmbiguousSubmission));
+
+        let broker_rejected_200 = FakeTransport::new(|request, _| {
+            if request.path == KIS_VTS_TOKEN_PATH {
+                return Ok(token_response());
+            }
+            Ok(json_response(
+                serde_json::json!({"rt_cd": "1", "msg1": "insufficient"}),
+                None,
+            ))
+        });
+        let err = client_with(broker_rejected_200)
+            .submit_order(OrderSide::Buy, "069500", 1, 10_000, date)
+            .await
+            .expect_err("broker rejected");
+        assert_eq!(err, VtsClientError::BrokerRejected);
+
+        let broker_rejected_400 = FakeTransport::new(|request, _| {
+            if request.path == KIS_VTS_TOKEN_PATH {
+                return Ok(token_response());
+            }
+            Ok(VtsHttpResponse {
+                status: 400,
+                headers: Vec::new(),
+                body: serde_json::json!({"rt_cd": "1"}).to_string().into_bytes(),
+            })
+        });
+        let err = client_with(broker_rejected_400)
+            .submit_order(OrderSide::Buy, "069500", 1, 10_000, date)
+            .await
+            .expect_err("broker rejected");
+        assert_eq!(err, VtsClientError::BrokerRejected);
+
+        let missing_rt_cd = FakeTransport::new(|request, _| {
+            if request.path == KIS_VTS_TOKEN_PATH {
+                return Ok(token_response());
+            }
+            Ok(json_response(
+                serde_json::json!({"output": {
+                    "KRX_FWDG_ORD_ORGNO": "00950",
+                    "ODNO": "0000012345",
+                    "ORD_TMD": "090102"
+                }}),
+                None,
+            ))
+        });
+        let err = client_with(missing_rt_cd)
+            .submit_order(OrderSide::Buy, "069500", 1, 10_000, date)
+            .await
+            .expect_err("missing rt_cd is ambiguous");
+        assert!(matches!(err, VtsClientError::AmbiguousSubmission));
+
+        let invalid_json = FakeTransport::new(|request, _| {
+            if request.path == KIS_VTS_TOKEN_PATH {
+                return Ok(token_response());
+            }
+            Ok(VtsHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"not-json".to_vec(),
+            })
+        });
+        let err = client_with(invalid_json)
+            .submit_order(OrderSide::Buy, "069500", 1, 10_000, date)
+            .await
+            .expect_err("invalid json is ambiguous");
         assert!(matches!(err, VtsClientError::AmbiguousSubmission));
 
         let malformed = FakeTransport::new(|request, _| {

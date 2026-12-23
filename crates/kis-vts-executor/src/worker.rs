@@ -170,12 +170,13 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             None => return Ok(active_outcome.unwrap_or(TickOutcome::Idle)),
         };
 
+        if let Some(outcome) = active_outcome {
+            return Ok(outcome);
+        }
+
         let control = self.store.get_control().await?;
         if self.is_killed(&control) {
             return Ok(TickOutcome::IdleKilled);
-        }
-        if let Some(outcome) = active_outcome {
-            return Ok(outcome);
         }
 
         let today_kst = self.clock().date_naive();
@@ -308,7 +309,12 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
         intent: &VtsOrderIntentRow,
         legs: &mut [VtsOrderLegRow],
     ) -> Result<Option<TickOutcome>, WorkerError> {
-        let sell_indices = indices_matching(legs, "SELL");
+        let sell_indices = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, leg)| leg.side == "SELL" && leg.state == "PENDING")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
         if sell_indices.is_empty() {
             return Ok(None);
         }
@@ -333,6 +339,14 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             let limit_price_krw = legs[index].limit_price_krw;
 
             self.reserve_leg(legs, index).await?;
+            if self.kill_file.exists() {
+                self.skip_leg(legs, index).await?;
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some("KILL_SWITCH_ACTIVE"))
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
             match self
                 .client
                 .submit_order(
@@ -369,6 +383,9 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
                     self.record_ack(legs, index, &ack).await?;
                     self.reconcile_leg_by_ack(legs, index, &ack).await?;
                     let leg = &legs[index];
+                    if is_live_leg_state(&leg.state) {
+                        return Ok(Some(TickOutcome::Active));
+                    }
                     if leg.state != "FILLED"
                         || leg.remaining_qty > 0
                         || leg.filled_qty < leg.planned_qty
@@ -394,7 +411,12 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
         intent: &VtsOrderIntentRow,
         legs: &mut [VtsOrderLegRow],
     ) -> Result<Option<TickOutcome>, WorkerError> {
-        let buy_indices = indices_matching(legs, "BUY");
+        let buy_indices = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, leg)| leg.side == "BUY" && leg.state == "PENDING")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
         if buy_indices.is_empty() {
             return Ok(None);
         }
@@ -448,7 +470,25 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
                 return Ok(Some(TickOutcome::Halted));
             }
 
+            let control = self.store.get_control().await?;
+            let current = self.store.get_intent(intent.intent_id).await?;
+            if let Some(code) = self.kill_or_cancel_code(&control, &current) {
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some(code))
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
+
             self.reserve_leg(legs, index).await?;
+            if self.kill_file.exists() {
+                self.skip_leg(legs, index).await?;
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some("KILL_SWITCH_ACTIVE"))
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
             match self
                 .client
                 .submit_order(
@@ -485,6 +525,9 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
                     self.record_ack(legs, index, &ack).await?;
                     self.reconcile_leg_by_ack(legs, index, &ack).await?;
                     let leg = &legs[index];
+                    if is_live_leg_state(&leg.state) {
+                        return Ok(Some(TickOutcome::Active));
+                    }
                     if leg.state != "FILLED" || leg.filled_qty < leg.planned_qty {
                         self.skip_pending_legs(legs).await?;
                         self.store
@@ -556,6 +599,7 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
         }
 
         if legs.iter().all(|leg| leg.state != "UNKNOWN") {
+            self.skip_pending_legs(&mut legs).await?;
             self.store
                 .complete_intent(intent.intent_id, "HALTED", Some("RECONCILED_MANUAL_REVIEW"))
                 .await?;
@@ -578,13 +622,29 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
     ) -> Result<TickOutcome, WorkerError> {
         let mut legs = self.store.list_legs_for_intent(intent.intent_id).await?;
 
-        let reserved_without_identity = legs
+        if legs.is_empty() {
+            self.store
+                .complete_intent(intent.intent_id, "HALTED", Some("CLAIM_INTERRUPTED"))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
+
+        if legs.iter().any(|leg| leg.state == "UNKNOWN") {
+            self.store
+                .set_intent_status(
+                    intent.intent_id,
+                    "UNKNOWN_LOCKED",
+                    Some("SUBMISSION_AMBIGUOUS"),
+                )
+                .await?;
+            let locked = self.store.get_intent(intent.intent_id).await?;
+            return self.reconcile_unknown_intent(locked).await;
+        }
+
+        if let Some(index) = legs
             .iter()
-            .enumerate()
-            .filter(|(_, leg)| leg.state == "RESERVED" && leg.broker_order_no.is_none())
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        if let Some(index) = reserved_without_identity.first().copied() {
+            .position(|leg| leg.state == "RESERVED" && leg.broker_order_no.is_none())
+        {
             self.lock_unknown_leg(&mut legs, index, "SUBMISSION_AMBIGUOUS")
                 .await?;
             self.store
@@ -597,24 +657,18 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             return Ok(TickOutcome::UnknownLocked);
         }
 
-        let open_indices = legs
+        let live_indices = legs
             .iter()
             .enumerate()
-            .filter(|(_, leg)| {
-                leg.broker_identity().is_some()
-                    && matches!(
-                        leg.state.as_str(),
-                        "SUBMITTED" | "OPEN" | "PARTIALLY_FILLED"
-                    )
-            })
+            .filter(|(_, leg)| is_live_leg_state(&leg.state))
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        if !open_indices.is_empty() {
+        if !live_indices.is_empty() {
             let records = self
                 .client
                 .inquire_daily_orders(intent.execution_date, intent.execution_date, None, None)
                 .await?;
-            for index in open_indices {
+            for index in live_indices {
                 let leg = legs[index].clone();
                 let Some(identity) = leg.broker_identity() else {
                     continue;
@@ -631,6 +685,15 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             }
         }
 
+        if legs.iter().any(|leg| is_live_leg_state(&leg.state)) {
+            let control = self.store.get_control().await?;
+            let current = self.store.get_intent(intent.intent_id).await?;
+            if self.kill_or_cancel_code(&control, &current).is_some() {
+                self.skip_pending_legs(&mut legs).await?;
+            }
+            return Ok(TickOutcome::Active);
+        }
+
         let control = self.store.get_control().await?;
         let current = self.store.get_intent(intent.intent_id).await?;
         if let Some(code) = self.kill_or_cancel_code(&control, &current) {
@@ -641,14 +704,66 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             return Ok(TickOutcome::Halted);
         }
 
-        if !legs.is_empty() && legs.iter().all(|leg| leg.state == "FILLED") {
+        if legs.iter().any(|leg| {
+            leg.side == "SELL"
+                && matches!(
+                    leg.state.as_str(),
+                    "CANCELLED" | "REJECTED" | "SKIPPED_SELL_HALT"
+                )
+        }) {
+            self.skip_pending_legs(&mut legs).await?;
+            self.store
+                .complete_intent(intent.intent_id, "HALTED", Some("SELL_PHASE_INCOMPLETE"))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
+
+        if legs
+            .iter()
+            .any(|leg| leg.side == "SELL" && leg.state == "PENDING")
+        {
+            let outcome = self.run_sell_phase(&intent, &mut legs).await?;
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
+        }
+
+        if legs.iter().any(|leg| {
+            leg.side == "BUY"
+                && matches!(
+                    leg.state.as_str(),
+                    "CANCELLED" | "REJECTED" | "SKIPPED_SELL_HALT"
+                )
+        }) {
+            self.skip_pending_legs(&mut legs).await?;
+            self.store
+                .complete_intent(intent.intent_id, "HALTED", Some("BUY_PHASE_INCOMPLETE"))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
+
+        if legs
+            .iter()
+            .any(|leg| leg.side == "BUY" && leg.state == "PENDING")
+        {
+            let outcome = self.run_buy_phase(&intent, &mut legs).await?;
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
+        }
+
+        if legs.iter().all(|leg| leg.state == "FILLED") {
             let _ = self.refresh_balance_snapshot().await?;
             self.store
                 .complete_intent(intent.intent_id, "COMPLETED", None)
                 .await?;
             return Ok(TickOutcome::Completed);
         }
-        Ok(TickOutcome::Active)
+
+        self.store
+            .complete_intent(intent.intent_id, "HALTED", Some("REBALANCE_INCOMPLETE"))
+            .await?;
+        Ok(TickOutcome::Halted)
     }
 
     async fn refresh_balance_snapshot(&self) -> Result<Option<VtsBalanceSnapshot>, WorkerError> {
@@ -795,6 +910,12 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
         Ok(())
     }
 
+    async fn skip_leg(&self, legs: &mut [VtsOrderLegRow], index: usize) -> Result<(), WorkerError> {
+        let mut update = LegExecutionUpdate::from_leg(&legs[index]);
+        update.state = "SKIPPED_SELL_HALT".to_owned();
+        self.persist_leg_update(legs, index, update).await
+    }
+
     async fn skip_pending_legs(&self, legs: &mut [VtsOrderLegRow]) -> Result<(), WorkerError> {
         let pending_indices = legs
             .iter()
@@ -803,9 +924,7 @@ impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         for index in pending_indices {
-            let mut update = LegExecutionUpdate::from_leg(&legs[index]);
-            update.state = "SKIPPED_SELL_HALT".to_owned();
-            self.persist_leg_update(legs, index, update).await?;
+            self.skip_leg(legs, index).await?;
         }
         Ok(())
     }
@@ -829,12 +948,8 @@ fn default_kst_clock() -> DateTime<FixedOffset> {
     Utc::now().with_timezone(&kst)
 }
 
-fn indices_matching(legs: &[VtsOrderLegRow], side: &str) -> Vec<usize> {
-    legs.iter()
-        .enumerate()
-        .filter(|(_, leg)| leg.side == side)
-        .map(|(index, _)| index)
-        .collect()
+fn is_live_leg_state(state: &str) -> bool {
+    matches!(state, "SUBMITTED" | "OPEN" | "PARTIALLY_FILLED")
 }
 
 fn apply_leg_update(leg: &mut VtsOrderLegRow, update: &LegExecutionUpdate) {
@@ -867,14 +982,18 @@ fn leg_state_from_broker(
     rejected_qty: i64,
     remaining_qty: i64,
 ) -> &'static str {
-    if planned_qty > 0 && filled_qty >= planned_qty {
+    if planned_qty > 0 && filled_qty >= planned_qty && remaining_qty == 0 {
         "FILLED"
+    } else if remaining_qty == 0 && cancelled_qty > 0 {
+        "CANCELLED"
+    } else if remaining_qty == 0 && rejected_qty > 0 {
+        "REJECTED"
     } else if filled_qty > 0 {
         "PARTIALLY_FILLED"
+    } else if cancelled_qty > 0 {
+        "CANCELLED"
     } else if rejected_qty > 0 {
         "REJECTED"
-    } else if cancelled_qty > 0 && remaining_qty == 0 {
-        "CANCELLED"
     } else {
         "OPEN"
     }
@@ -1176,6 +1295,7 @@ mod tests {
         buyable_qty: u64,
         buyable_amt: i64,
         submit_fail: bool,
+        submit_rejected: bool,
         fill_on_order: bool,
         daily_orders: Vec<JsonValue>,
         next_order_no: u32,
@@ -1203,6 +1323,7 @@ mod tests {
                     buyable_qty: 100_000,
                     buyable_amt: 1_000_000_000,
                     submit_fail: false,
+                    submit_rejected: false,
                     fill_on_order: true,
                     daily_orders: Vec::new(),
                     next_order_no: 1,
@@ -1220,6 +1341,10 @@ mod tests {
 
         fn set_submit_fail(&self, fail: bool) {
             self.state.lock().expect("lock").submit_fail = fail;
+        }
+
+        fn set_submit_rejected(&self, rejected: bool) {
+            self.state.lock().expect("lock").submit_rejected = rejected;
         }
 
         fn set_fill_on_order(&self, fill: bool) {
@@ -1352,6 +1477,15 @@ mod tests {
                     price,
                     body,
                 });
+                if state.submit_rejected {
+                    return Ok(VtsHttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: json!({"rt_cd": "1", "msg1": "order rejected"})
+                            .to_string()
+                            .into_bytes(),
+                    });
+                }
                 if state.submit_fail {
                     return Err(VtsTransportError::RequestFailed);
                 }
@@ -1389,6 +1523,41 @@ mod tests {
             }
             Err(VtsTransportError::ForbiddenRequest)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn daily_order_row(
+        order_no: &str,
+        symbol: &str,
+        side_code: &str,
+        quantity: u64,
+        price: i64,
+        filled_qty: u64,
+        remaining_qty: u64,
+        cancelled_qty: u64,
+        rejected_qty: u64,
+        order_date: &str,
+    ) -> JsonValue {
+        let avg_prvs = if filled_qty > 0 {
+            price.to_string()
+        } else {
+            "0".to_owned()
+        };
+        json!({
+            "ord_dt": order_date,
+            "ord_gno_brno": "00950",
+            "odno": order_no,
+            "ord_tmd": "090000",
+            "pdno": symbol,
+            "sll_buy_dvsn_cd": side_code,
+            "ord_qty": quantity.to_string(),
+            "ord_unpr": price.to_string(),
+            "tot_ccld_qty": filled_qty.to_string(),
+            "avg_prvs": avg_prvs,
+            "rmn_qty": remaining_qty.to_string(),
+            "cncl_cfrm_qty": cancelled_qty.to_string(),
+            "rjct_qty": rejected_qty.to_string()
+        })
     }
 
     fn filled_daily_order(
@@ -1960,7 +2129,7 @@ mod tests {
             "50123456",
         );
         let outcome = worker.run_tick().await.expect("tick");
-        assert_eq!(outcome, TickOutcome::Halted);
+        assert_eq!(outcome, TickOutcome::Active);
 
         let posts = broker.order_posts();
         assert_eq!(posts.len(), 1);
@@ -1971,12 +2140,210 @@ mod tests {
         assert_eq!(legs[0].state, "OPEN");
         assert_eq!(legs[0].filled_qty, 0);
         assert_eq!(legs[0].remaining_qty, 500);
+        assert_eq!(legs[1].state, "PENDING");
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "SELLING");
+        assert!(intent.completed_at.is_none());
+
+        broker.set_daily_orders(vec![daily_order_row(
+            "0000000001",
+            "114260",
+            "01",
+            500,
+            10_000,
+            0,
+            0,
+            500,
+            0,
+            "20261223",
+        )]);
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Halted);
+        assert_eq!(broker.order_posts().len(), 1);
+
+        let legs = store.legs();
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].state, "CANCELLED");
+        assert_eq!(legs[0].cancelled_qty, 500);
         assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
 
         let intent = store.single_intent();
         assert_eq!(intent.status, "HALTED");
         assert_eq!(intent.error_code.as_deref(), Some("SELL_PHASE_INCOMPLETE"));
         assert!(intent.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn open_sell_leg_resumes_buy_phase_when_filled_on_later_tick() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_fill_on_order(false);
+        let store = FakeStore::new(
+            control_row(false, Some(bound)),
+            vec![approved_intent(test_date())],
+        );
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Active);
+        assert_eq!(broker.order_posts().len(), 1);
+        assert_eq!(store.single_intent().status, "SELLING");
+        assert_eq!(store.legs()[0].state, "OPEN");
+
+        broker.set_fill_on_order(true);
+        broker.set_daily_orders(vec![daily_order_row(
+            "0000000001",
+            "114260",
+            "01",
+            500,
+            10_000,
+            500,
+            0,
+            0,
+            0,
+            "20261223",
+        )]);
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Completed);
+
+        let posts = broker.order_posts();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].side_code, "01");
+        assert_eq!(posts[1].side_code, "02");
+        assert_eq!(posts[1].symbol, "069500");
+
+        let legs = store.legs();
+        assert!(legs.iter().all(|leg| leg.state == "FILLED"));
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "COMPLETED");
+        assert!(intent.error_code.is_none());
+        assert!(intent.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn active_intent_with_unknown_leg_promotes_to_unknown_locked_and_reconciles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_daily_orders(vec![daily_order_row(
+            "0000000001",
+            "114260",
+            "01",
+            500,
+            10_000,
+            500,
+            0,
+            0,
+            0,
+            "20261223",
+        )]);
+        let mut intent = approved_intent(test_date());
+        intent.status = "SELLING".to_owned();
+        intent.claimed_at = Some(Utc::now());
+        let intent_id = intent.intent_id;
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+        let sell_leg = store
+            .insert_leg(&NewVtsOrderLeg {
+                leg_id: Uuid::new_v4(),
+                intent_id,
+                sequence_no: 0,
+                side: OrderSide::Sell,
+                symbol: "114260".to_owned(),
+                planned_qty: 500,
+                limit_price_krw: 10_000,
+            })
+            .await
+            .expect("sell leg");
+        store
+            .insert_leg(&NewVtsOrderLeg {
+                leg_id: Uuid::new_v4(),
+                intent_id,
+                sequence_no: 1,
+                side: OrderSide::Buy,
+                symbol: "069500".to_owned(),
+                planned_qty: 1_000,
+                limit_price_krw: 10_000,
+            })
+            .await
+            .expect("buy leg");
+        let mut unknown_update = LegExecutionUpdate::from_leg(&sell_leg);
+        unknown_update.state = "UNKNOWN".to_owned();
+        unknown_update.reconciliation_state = "unresolved".to_owned();
+        unknown_update.error_code = Some("SUBMISSION_AMBIGUOUS".to_owned());
+        store
+            .update_leg_execution(sell_leg.leg_id, &unknown_update)
+            .await
+            .expect("lock unknown");
+
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Reconciled);
+        assert!(broker.order_posts().is_empty());
+
+        let legs = store.legs();
+        assert_eq!(legs[0].state, "FILLED");
+        assert_eq!(legs[0].reconciliation_state, "reconciled");
+        assert_eq!(legs[0].broker_order_no.as_deref(), Some("0000000001"));
+        assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "HALTED");
+        assert_eq!(
+            intent.error_code.as_deref(),
+            Some("RECONCILED_MANUAL_REVIEW")
+        );
+        assert!(intent.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn broker_rejected_order_halts_without_unknown_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_submit_rejected(true);
+        let store = FakeStore::new(
+            control_row(false, Some(bound)),
+            vec![approved_intent(test_date())],
+        );
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Halted);
+        assert_eq!(broker.order_posts().len(), 1);
+
+        let legs = store.legs();
+        assert_eq!(legs[0].state, "REJECTED");
+        assert_eq!(legs[0].error_code.as_deref(), Some("BROKER_REJECTED"));
+        assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
+        assert!(!legs.iter().any(|leg| leg.state == "UNKNOWN"));
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "HALTED");
+        assert_eq!(intent.error_code.as_deref(), Some("BROKER_REJECTED"));
+        assert!(intent.completed_at.is_some());
+    }
+
+    #[test]
+    fn leg_state_from_broker_maps_terminal_partial_cancel_and_reject() {
+        assert_eq!(leg_state_from_broker(2, 2, 0, 0, 0), "FILLED");
+        assert_eq!(leg_state_from_broker(2, 1, 1, 0, 0), "CANCELLED");
+        assert_eq!(leg_state_from_broker(2, 1, 0, 1, 0), "REJECTED");
+        assert_eq!(leg_state_from_broker(2, 1, 0, 0, 1), "PARTIALLY_FILLED");
+        assert_eq!(leg_state_from_broker(2, 0, 1, 0, 1), "CANCELLED");
+        assert_eq!(leg_state_from_broker(2, 0, 0, 1, 1), "REJECTED");
+        assert_eq!(leg_state_from_broker(2, 0, 0, 0, 2), "OPEN");
     }
 
     #[tokio::test]
@@ -2091,7 +2458,7 @@ mod tests {
         assert_eq!(legs[0].reconciliation_state, "reconciled");
         assert_eq!(legs[0].broker_order_no.as_deref(), Some("0000000001"));
         assert_eq!(legs[0].filled_qty, 500);
-        assert_eq!(legs[1].state, "PENDING");
+        assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
         let intent = store.single_intent();
         assert_eq!(intent.status, "HALTED");
         assert_eq!(
