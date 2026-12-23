@@ -3137,7 +3137,7 @@ mod tests {
             let row = OwnerSessionRow {
                 session_hash: session_hash.to_vec(),
                 csrf_hash: csrf_hash.to_vec(),
-                created_at: now.clone(),
+                created_at: now,
                 last_seen_at: now,
                 expires_at,
                 totp_stepup_until,
@@ -3260,13 +3260,13 @@ mod tests {
                     .publications
                     .iter()
                     .filter(|row| row.strategy_id.as_str() == strategy_id && row.as_of == date)
-                    .max_by_key(|row| (row.is_current, row.published_at.clone()))
+                    .max_by_key(|row| (row.is_current, row.published_at))
                     .cloned(),
                 None => state
                     .publications
                     .iter()
                     .filter(|row| row.strategy_id.as_str() == strategy_id && row.is_current)
-                    .max_by_key(|row| (row.as_of, row.published_at.clone()))
+                    .max_by_key(|row| (row.as_of, row.published_at))
                     .cloned(),
             };
             Ok(found)
@@ -3339,7 +3339,7 @@ mod tests {
                 retryable: true,
                 raw_manifest_sha256: None,
                 parquet_sha256: None,
-                created_at: now.clone(),
+                created_at: now,
                 updated_at: now,
             };
             state.universe.push(row.clone());
