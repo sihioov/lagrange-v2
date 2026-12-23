@@ -491,12 +491,9 @@ impl FixedPoint {
         }
         if new_scale > self.scale {
             let factor = pow10(new_scale - self.scale);
-            let bits = self
-                .bits
-                .checked_mul(factor)
-                .ok_or(DomainError::Overflow {
-                    operation: "scale_up",
-                })?;
+            let bits = self.bits.checked_mul(factor).ok_or(DomainError::Overflow {
+                operation: "scale_up",
+            })?;
             return Ok(Self {
                 bits,
                 scale: new_scale,
@@ -991,10 +988,7 @@ impl StockMembershipState {
                 )
                 | (
                     Self::Backfilling,
-                    Self::Materializing
-                        | Self::InsufficientHistory
-                        | Self::Failed
-                        | Self::Disabled
+                    Self::Materializing | Self::InsufficientHistory | Self::Failed | Self::Disabled
                 )
                 | (
                     Self::Materializing,
@@ -1147,7 +1141,9 @@ mod tests {
 
     #[test]
     fn stock_membership_fsm_rejects_illegal_edges() {
-        assert!(StockMembershipState::Requested.can_transition_to(StockMembershipState::Validating));
+        assert!(
+            StockMembershipState::Requested.can_transition_to(StockMembershipState::Validating)
+        );
         assert!(
             StockMembershipState::Materializing
                 .transition_to(StockMembershipState::Ready)
