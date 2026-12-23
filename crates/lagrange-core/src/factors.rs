@@ -36,9 +36,10 @@ pub fn sma(closes: &[f64], window: usize) -> Option<f64> {
     result.is_finite().then_some(result)
 }
 
-/// Sample standard deviation (`ddof = 1`) of the trailing `window` daily simple
-/// returns, annualized by `sqrt(252)`.
+/// Sample standard deviation (`ddof = 1`) of the trailing `window` daily log
+/// returns `ln(P_t / P_{t-1})`, annualized by `sqrt(252)`.
 ///
+/// Matches `Lagrange` `RealizedVolFactor` and `lagrange-alpha` `vol_N`.
 /// Requires at least `window + 1` closes and `window >= 2`.
 pub fn realized_vol_annualized(closes: &[f64], window: usize) -> Option<f64> {
     if window < 2 || closes.len() < window + 1 {
@@ -52,11 +53,11 @@ pub fn realized_vol_annualized(closes: &[f64], window: usize) -> Option<f64> {
         if !previous.is_finite() || !current.is_finite() || previous <= 0.0 || current <= 0.0 {
             return None;
         }
-        let daily_return = current / previous - 1.0;
-        if !daily_return.is_finite() {
+        let log_return = (current / previous).ln();
+        if !log_return.is_finite() {
             return None;
         }
-        returns.push(daily_return);
+        returns.push(log_return);
     }
     let mean = returns.iter().sum::<f64>() / window as f64;
     let variance = returns
@@ -250,12 +251,12 @@ mod tests {
     }
 
     #[test]
-    fn realized_vol_matches_sample_stdev_of_simple_returns_annualized() {
+    fn realized_vol_matches_sample_stdev_of_log_returns_annualized() {
         let closes = [100.0, 110.0, 100.0, 105.0];
         let returns = [
-            110.0 / 100.0 - 1.0,
-            100.0 / 110.0 - 1.0,
-            105.0 / 100.0 - 1.0,
+            (110.0_f64 / 100.0).ln(),
+            (100.0_f64 / 110.0).ln(),
+            (105.0_f64 / 100.0).ln(),
         ];
         let mean = returns.iter().sum::<f64>() / 3.0;
         let variance = returns
@@ -266,7 +267,7 @@ mod tests {
         let expected = variance.sqrt() * 252.0_f64.sqrt();
         assert_close(realized_vol_annualized(&closes, 3).unwrap(), expected);
         assert_close(realized_vol_annualized(&closes, 2).unwrap(), {
-            let pair = [100.0_f64 / 110.0 - 1.0, 105.0 / 100.0 - 1.0];
+            let pair = [(100.0_f64 / 110.0).ln(), (105.0_f64 / 100.0).ln()];
             let mean = pair.iter().sum::<f64>() / 2.0;
             let variance = pair
                 .iter()

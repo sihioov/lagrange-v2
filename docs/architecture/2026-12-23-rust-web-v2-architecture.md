@@ -455,7 +455,7 @@ pub struct VtsExecutor<T: VtsHttpTransport> {
 | 지표 ID | 수식과 윈도우 | 소비 전략 / 용도 |
 | --- | --- | --- |
 | `sma_20`, `sma_50`, `sma_60`, `sma_200` | 최근 $W$ 거래일 종가 산술평균 (표본 수 $< W$이면 `None`) | ETF11 `trend_following`(`50`, `200`), Stock V2 `trend_20_60` |
-| `vol_20`, `vol_60`, `vol_120` | 최근 $W$개 일간 수익률 $r_t = P_t/P_{t-1}-1$의 표본표준편차(`ddof=1`) $\times \sqrt{252}$ | ETF11 `inverse_volatility`(`60`), Stock V2 변동성 필터 |
+| `vol_20`, `vol_60`, `vol_120` | ETF11 `vol_60`: 최근 $W$개 일간 로그수익률 $\ln(P_t/P_{t-1})$ 표본표준편차(`ddof=1`) $\times \sqrt{252}$. Stock V2: 단순수익률 모표준편차(`ddof=0`) $\times \sqrt{252}$ (`owner_equity_v2.rs` 동치) | ETF11 `inverse_volatility`(`60`), Stock V2 변동성 필터 |
 | `return_20`, `return_60`, `return_120` | $P_t / P_{t-W} - 1$ (거래일 기준) | Stock V2 횡단면 점수 및 `ResearchCondition` |
 | `return_12m` | 달력 기준 12개월 전 말일 이하 마지막 거래일 종가 대비 수익률 | ETF11 `dual_momentum` |
 | `momentum_12_1` | 12개월 전 종가 대비 1개월 전 종가 수익률 ($P_{t-1m}/P_{t-12m} - 1$) | ETF11 `relative_momentum` |
