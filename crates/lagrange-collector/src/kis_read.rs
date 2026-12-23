@@ -874,13 +874,12 @@ mod tests {
         authorization: Option<String>,
     }
 
+    type FakeHandler =
+        dyn Fn(&SafeHttpRequest, usize) -> Result<SafeHttpResponse, TransportError> + Send + Sync;
+
     struct FakeTransport {
         state: Mutex<Vec<RecordedRequest>>,
-        handler: Arc<
-            dyn Fn(&SafeHttpRequest, usize) -> Result<SafeHttpResponse, TransportError>
-                + Send
-                + Sync,
-        >,
+        handler: Arc<FakeHandler>,
     }
 
     impl FakeTransport {

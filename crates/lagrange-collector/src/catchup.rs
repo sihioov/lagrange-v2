@@ -1591,7 +1591,7 @@ mod tests {
                 daily_bar(
                     &stock,
                     start.checked_add_days(offset).expect("date"),
-                    100 + offset as i64,
+                    100 + offset,
                     1_000,
                 )
             })
@@ -1616,7 +1616,7 @@ mod tests {
                 daily_bar(
                     &other,
                     start.checked_add_days(offset).expect("date"),
-                    100 + offset as i64,
+                    100 + offset,
                     1_000,
                 )
             })
