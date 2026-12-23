@@ -1,0 +1,1633 @@
+//! PostgreSQL `app`-role repository for Lagrange v2.
+//!
+//! Every query in this module is a runtime `sqlx::query` call so the crate
+//! compiles without `DATABASE_URL` or compile-time checked query macros. The
+//! methods honor the least-privilege grants for the `app` role in
+//! `migrations/0001_init.sql`, including the column-level VTS boundary.
+
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use lagrange_core::domain::StockMembershipState;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use sqlx::Row;
+use sqlx::postgres::{PgPool, PgRow};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// The complete initial schema, applied once by the `migrator` role.
+pub const INIT_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql");
+
+/// Transaction-scoped advisory lock key serializing active stock registrations.
+const STOCK_UNIVERSE_LOCK_KEY: i64 = 0x4c41_4752_5354_4b32;
+
+/// Compact fail-closed repository error.
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+    #[error("record not found")]
+    NotFound,
+    #[error("invalid input: {0}")]
+    InvalidInput(&'static str),
+    #[error("invalid stock membership state: {0}")]
+    InvalidStockState(String),
+    #[error("illegal stock membership transition: {from} -> {to}")]
+    IllegalStockTransition {
+        from: StockMembershipState,
+        to: StockMembershipState,
+    },
+    #[error("active stock universe limit reached: {max_active}")]
+    UniverseLimitReached { max_active: i64 },
+}
+
+/// Applies `0001_init.sql` as the `migrator` role on a fresh database.
+pub async fn apply_init_schema(pool: &PgPool) -> Result<(), DbError> {
+    sqlx::raw_sql(INIT_SCHEMA_SQL).execute(pool).await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct PgAppRepo {
+    pool: PgPool,
+}
+
+impl PgAppRepo {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub async fn ping(&self) -> Result<(), DbError> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // 1. Owner auth, sessions, append-only audit
+    // -----------------------------------------------------------------
+
+    pub async fn get_auth_state(&self) -> Result<OwnerAuthStateRow, DbError> {
+        let row = sqlx::query(
+            "SELECT failed_attempts, locked_until, last_accepted_totp_step \
+             FROM owner_auth_state WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_owner_auth_state(&row)
+    }
+
+    pub async fn record_auth_failure(
+        &self,
+        max_attempts: i32,
+        lock_duration_secs: i64,
+    ) -> Result<OwnerAuthStateRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE owner_auth_state
+            SET failed_attempts = failed_attempts + 1,
+                locked_until = CASE
+                    WHEN failed_attempts + 1 >= $1
+                        THEN now() + make_interval(secs => $2::double precision)
+                    ELSE locked_until
+                END,
+                updated_at = now()
+            WHERE id = 1
+            RETURNING failed_attempts, locked_until, last_accepted_totp_step
+            "#,
+        )
+        .bind(max_attempts)
+        .bind(lock_duration_secs)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_owner_auth_state(&row)
+    }
+
+    /// Atomically consumes a TOTP step. Replay is impossible because the
+    /// conditional UPDATE only succeeds when `last_accepted_totp_step < step`.
+    pub async fn accept_totp_step(&self, step: i64) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE owner_auth_state
+            SET failed_attempts = 0,
+                locked_until = NULL,
+                last_accepted_totp_step = $1,
+                updated_at = now()
+            WHERE id = 1 AND last_accepted_totp_step < $1
+            RETURNING id
+            "#,
+        )
+        .bind(step)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn create_session(
+        &self,
+        session_hash: &[u8],
+        csrf_hash: &[u8],
+        expires_at: DateTime<Utc>,
+        totp_stepup_until: Option<DateTime<Utc>>,
+        client_ip_hash: Option<&[u8]>,
+    ) -> Result<OwnerSessionRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO owner_sessions (
+                session_hash, csrf_hash, expires_at, totp_stepup_until, client_ip_hash
+            )
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING session_hash, csrf_hash, created_at, last_seen_at, expires_at,
+                      totp_stepup_until, revoked_at
+            "#,
+        )
+        .bind(session_hash)
+        .bind(csrf_hash)
+        .bind(expires_at)
+        .bind(totp_stepup_until)
+        .bind(client_ip_hash)
+        .fetch_one(&self.pool)
+        .await?;
+        map_owner_session(&row)
+    }
+
+    pub async fn get_active_session(
+        &self,
+        session_hash: &[u8],
+    ) -> Result<Option<OwnerSessionRow>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT session_hash, csrf_hash, created_at, last_seen_at, expires_at,
+                   totp_stepup_until, revoked_at
+            FROM owner_sessions
+            WHERE session_hash = $1 AND revoked_at IS NULL AND expires_at > now()
+            "#,
+        )
+        .bind(session_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(map_owner_session).transpose()
+    }
+
+    pub async fn touch_session(&self, session_hash: &[u8]) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE owner_sessions
+            SET last_seen_at = now()
+            WHERE session_hash = $1 AND revoked_at IS NULL AND expires_at > now()
+            RETURNING session_hash
+            "#,
+        )
+        .bind(session_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn revoke_session(&self, session_hash: &[u8]) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE owner_sessions
+            SET revoked_at = now()
+            WHERE session_hash = $1 AND revoked_at IS NULL
+            RETURNING session_hash
+            "#,
+        )
+        .bind(session_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// Appends one audit event. The `app` role has no UPDATE or DELETE grant.
+    pub async fn insert_audit_event(
+        &self,
+        category: &str,
+        action: &str,
+        outcome: &str,
+        detail_code: Option<&str>,
+    ) -> Result<AuditEventRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO audit_events (category, action, outcome, detail_code)
+            VALUES ($1, $2, $3, $4)
+            RETURNING event_id, category, action, outcome, detail_code, created_at
+            "#,
+        )
+        .bind(category)
+        .bind(action)
+        .bind(outcome)
+        .bind(detail_code)
+        .fetch_one(&self.pool)
+        .await?;
+        map_audit_event(&row)
+    }
+
+    pub async fn list_recent_audit_events(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<AuditEventRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT event_id, category, action, outcome, detail_code, created_at
+            FROM audit_events
+            ORDER BY created_at DESC, event_id DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(non_negative_limit(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_audit_event).collect()
+    }
+
+    // -----------------------------------------------------------------
+    // 2. Trading calendar, collector runs, backup runs
+    // -----------------------------------------------------------------
+
+    pub async fn upsert_trading_calendar_day(
+        &self,
+        date: NaiveDate,
+        is_open: bool,
+        batch_id: Uuid,
+        raw_sha256: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO trading_calendar (
+                trading_date, is_open, source_batch_id, raw_sha256, observed_at
+            )
+            VALUES ($1, $2, $3, $4, now())
+            ON CONFLICT (trading_date) DO UPDATE
+            SET is_open = EXCLUDED.is_open,
+                source_batch_id = EXCLUDED.source_batch_id,
+                raw_sha256 = EXCLUDED.raw_sha256,
+                observed_at = now()
+            "#,
+        )
+        .bind(date)
+        .bind(is_open)
+        .bind(batch_id)
+        .bind(raw_sha256)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn latest_open_trading_date(
+        &self,
+        through: NaiveDate,
+    ) -> Result<Option<NaiveDate>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT MAX(trading_date) AS latest_date
+            FROM trading_calendar
+            WHERE is_open = TRUE AND trading_date <= $1
+            "#,
+        )
+        .bind(through)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get::<Option<NaiveDate>, _>("latest_date")?)
+    }
+
+    pub async fn latest_calendar_date(&self) -> Result<Option<NaiveDate>, DbError> {
+        let row = sqlx::query("SELECT MAX(trading_date) AS latest_date FROM trading_calendar")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.try_get::<Option<NaiveDate>, _>("latest_date")?)
+    }
+
+    pub async fn open_trading_dates_between(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Vec<NaiveDate>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT trading_date
+            FROM trading_calendar
+            WHERE is_open = TRUE AND trading_date BETWEEN $1 AND $2
+            ORDER BY trading_date ASC
+            "#,
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok(row.try_get::<NaiveDate, _>("trading_date")?))
+            .collect()
+    }
+
+    pub async fn start_collector_run(
+        &self,
+        scope: &str,
+        from_date: Option<NaiveDate>,
+        to_date: Option<NaiveDate>,
+    ) -> Result<CollectorRunRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO collector_runs (scope, from_date, to_date, status)
+            VALUES ($1, $2, $3, 'RUNNING')
+            RETURNING run_id, scope, from_date, to_date, status, kis_get_count,
+                      ksd_halt_code, error_code, started_at, finished_at
+            "#,
+        )
+        .bind(scope)
+        .bind(from_date)
+        .bind(to_date)
+        .fetch_one(&self.pool)
+        .await?;
+        map_collector_run(&row)
+    }
+
+    pub async fn finish_collector_run(
+        &self,
+        run_id: Uuid,
+        status: &str,
+        kis_get_count: i32,
+        ksd_halt_code: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Result<CollectorRunRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE collector_runs
+            SET status = $2,
+                kis_get_count = $3,
+                ksd_halt_code = $4,
+                error_code = $5,
+                finished_at = now()
+            WHERE run_id = $1
+            RETURNING run_id, scope, from_date, to_date, status, kis_get_count,
+                      ksd_halt_code, error_code, started_at, finished_at
+            "#,
+        )
+        .bind(run_id)
+        .bind(status)
+        .bind(kis_get_count)
+        .bind(ksd_halt_code)
+        .bind(error_code)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_collector_run(&row)
+    }
+
+    pub async fn list_recent_collector_runs(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<CollectorRunRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT run_id, scope, from_date, to_date, status, kis_get_count,
+                   ksd_halt_code, error_code, started_at, finished_at
+            FROM collector_runs
+            ORDER BY started_at DESC, run_id DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(non_negative_limit(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_collector_run).collect()
+    }
+
+    pub async fn list_recent_backup_runs(&self, limit: i64) -> Result<Vec<BackupRunRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT backup_id, backup_date_kst, status, pg_dump_sha256,
+                   pg_restore_verified, files_sha256_verified, total_backup_bytes,
+                   free_disk_bytes, pruned_sets, error_code, started_at, finished_at
+            FROM backup_runs
+            ORDER BY backup_date_kst DESC, finished_at DESC, backup_id DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(non_negative_limit(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_backup_run).collect()
+    }
+
+    // -----------------------------------------------------------------
+    // 3. ETF11 publications
+    // -----------------------------------------------------------------
+
+    /// Publishes one batch in a single transaction. For every strategy in the
+    /// batch, the previous current row is demoted before the new snapshot is
+    /// inserted or promoted to `is_current = TRUE`.
+    pub async fn publish_etf11_batch(
+        &self,
+        pubs: &[NewEtf11Publication],
+    ) -> Result<Vec<Etf11PublicationRow>, DbError> {
+        if pubs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut seen = BTreeSet::new();
+        for publication in pubs {
+            if !seen.insert(publication.strategy_id.as_str()) {
+                return Err(DbError::InvalidInput(
+                    "duplicate strategy_id in ETF11 publication batch",
+                ));
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+        for strategy_id in &seen {
+            sqlx::query(
+                r#"
+                UPDATE etf11_publications
+                SET is_current = FALSE
+                WHERE strategy_id = $1 AND is_current = TRUE
+                "#,
+            )
+            .bind(*strategy_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let mut out = Vec::with_capacity(pubs.len());
+        for publication in pubs {
+            let row = sqlx::query(
+                r#"
+                INSERT INTO etf11_publications (
+                    as_of, strategy_id, strategy_version, cash_weight_ppm,
+                    targets_json, portfolio_reasons_json, data_manifest_sha256,
+                    target_snapshot_sha256, is_current, published_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, now())
+                ON CONFLICT (as_of, strategy_id, target_snapshot_sha256)
+                DO UPDATE SET
+                    strategy_version = EXCLUDED.strategy_version,
+                    cash_weight_ppm = EXCLUDED.cash_weight_ppm,
+                    targets_json = EXCLUDED.targets_json,
+                    portfolio_reasons_json = EXCLUDED.portfolio_reasons_json,
+                    data_manifest_sha256 = EXCLUDED.data_manifest_sha256,
+                    is_current = TRUE,
+                    published_at = now()
+                RETURNING publication_id, as_of, strategy_id, strategy_version,
+                          cash_weight_ppm, targets_json, portfolio_reasons_json,
+                          data_manifest_sha256, target_snapshot_sha256, is_current,
+                          published_at
+                "#,
+            )
+            .bind(publication.as_of)
+            .bind(&publication.strategy_id)
+            .bind(&publication.strategy_version)
+            .bind(publication.cash_weight_ppm)
+            .bind(&publication.targets_json)
+            .bind(&publication.portfolio_reasons_json)
+            .bind(&publication.data_manifest_sha256)
+            .bind(&publication.target_snapshot_sha256)
+            .fetch_one(&mut *tx)
+            .await?;
+            out.push(map_etf11_publication(&row)?);
+        }
+
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    pub async fn get_etf11_publication(
+        &self,
+        strategy_id: &str,
+        as_of: Option<NaiveDate>,
+    ) -> Result<Option<Etf11PublicationRow>, DbError> {
+        let row = match as_of {
+            Some(date) => {
+                sqlx::query(
+                    r#"
+                    SELECT publication_id, as_of, strategy_id, strategy_version,
+                           cash_weight_ppm, targets_json, portfolio_reasons_json,
+                           data_manifest_sha256, target_snapshot_sha256, is_current,
+                           published_at
+                    FROM etf11_publications
+                    WHERE strategy_id = $1 AND as_of = $2
+                    ORDER BY is_current DESC, published_at DESC, publication_id DESC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(strategy_id)
+                .bind(date)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    r#"
+                    SELECT publication_id, as_of, strategy_id, strategy_version,
+                           cash_weight_ppm, targets_json, portfolio_reasons_json,
+                           data_manifest_sha256, target_snapshot_sha256, is_current,
+                           published_at
+                    FROM etf11_publications
+                    WHERE strategy_id = $1 AND is_current = TRUE
+                    ORDER BY as_of DESC, published_at DESC, publication_id DESC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(strategy_id)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
+        row.as_ref().map(map_etf11_publication).transpose()
+    }
+
+    pub async fn list_etf11_available_dates(
+        &self,
+        strategy_id: &str,
+        limit: i64,
+    ) -> Result<Vec<NaiveDate>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT as_of
+            FROM etf11_publications
+            WHERE strategy_id = $1
+            ORDER BY as_of DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(strategy_id)
+        .bind(non_negative_limit(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| Ok(row.try_get::<NaiveDate, _>("as_of")?))
+            .collect()
+    }
+
+    pub async fn latest_etf11_as_of(&self) -> Result<Option<NaiveDate>, DbError> {
+        let row = sqlx::query("SELECT MAX(as_of) AS latest_as_of FROM etf11_publications")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.try_get::<Option<NaiveDate>, _>("latest_as_of")?)
+    }
+
+    // -----------------------------------------------------------------
+    // 4. Stock V2 universe and signal snapshots
+    // -----------------------------------------------------------------
+
+    pub async fn list_stock_universe(&self) -> Result<Vec<StockUniverseRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT instrument_id, display_name, state, generation, last_observed_date,
+                   observed_sessions, isolated_from_signals, failure_code, retryable,
+                   raw_manifest_sha256, parquet_sha256, created_at, updated_at
+            FROM stock_universe
+            ORDER BY instrument_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_stock_universe).collect()
+    }
+
+    /// Registers a new stock under a transaction-scoped advisory lock so the
+    /// number of active (non-DISABLED) instruments cannot exceed `max_active`.
+    pub async fn register_stock(
+        &self,
+        instrument_id: &str,
+        display_name: &str,
+        max_active: i64,
+    ) -> Result<StockUniverseRow, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(STOCK_UNIVERSE_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+
+        let count_row = sqlx::query(
+            "SELECT COUNT(*) AS active_count FROM stock_universe WHERE state <> 'DISABLED'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let active_count: i64 = count_row.try_get("active_count")?;
+        if active_count >= max_active {
+            return Err(DbError::UniverseLimitReached { max_active });
+        }
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO stock_universe (
+                instrument_id, display_name, state, generation, last_observed_date,
+                observed_sessions, isolated_from_signals, failure_code, retryable,
+                raw_manifest_sha256, parquet_sha256
+            )
+            VALUES ($1, $2, 'REQUESTED', 1, NULL, 0, FALSE, NULL, TRUE, NULL, NULL)
+            RETURNING instrument_id, display_name, state, generation, last_observed_date,
+                      observed_sessions, isolated_from_signals, failure_code, retryable,
+                      raw_manifest_sha256, parquet_sha256, created_at, updated_at
+            "#,
+        )
+        .bind(instrument_id)
+        .bind(display_name)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let stock = map_stock_universe(&row)?;
+        tx.commit().await?;
+        Ok(stock)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_stock_state(
+        &self,
+        instrument_id: &str,
+        state: &str,
+        generation: i64,
+        last_observed_date: Option<NaiveDate>,
+        observed_sessions: i32,
+        isolated: bool,
+        failure_code: Option<&str>,
+        retryable: bool,
+        raw_manifest_sha256: Option<&str>,
+        parquet_sha256: Option<&str>,
+    ) -> Result<StockUniverseRow, DbError> {
+        parse_stock_state(state)?;
+        let row = sqlx::query(
+            r#"
+            UPDATE stock_universe
+            SET state = $2,
+                generation = $3,
+                last_observed_date = $4,
+                observed_sessions = $5,
+                isolated_from_signals = $6,
+                failure_code = $7,
+                retryable = $8,
+                raw_manifest_sha256 = $9,
+                parquet_sha256 = $10,
+                updated_at = now()
+            WHERE instrument_id = $1
+            RETURNING instrument_id, display_name, state, generation, last_observed_date,
+                      observed_sessions, isolated_from_signals, failure_code, retryable,
+                      raw_manifest_sha256, parquet_sha256, created_at, updated_at
+            "#,
+        )
+        .bind(instrument_id)
+        .bind(state)
+        .bind(generation)
+        .bind(last_observed_date)
+        .bind(observed_sessions)
+        .bind(isolated)
+        .bind(failure_code)
+        .bind(retryable)
+        .bind(raw_manifest_sha256)
+        .bind(parquet_sha256)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_stock_universe(&row)
+    }
+
+    /// Applies an Owner `retry` (`true`) or `disable` (`false`) action after
+    /// validating the transition with `StockMembershipState`.
+    pub async fn apply_stock_user_action(
+        &self,
+        instrument_id: &str,
+        retry: bool,
+    ) -> Result<StockUniverseRow, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let existing =
+            sqlx::query("SELECT state FROM stock_universe WHERE instrument_id = $1 FOR UPDATE")
+                .bind(instrument_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(DbError::NotFound)?;
+
+        let current_state: String = existing.try_get("state")?;
+        let current = parse_stock_state(&current_state)?;
+        let next = if retry {
+            StockMembershipState::Requested
+        } else {
+            StockMembershipState::Disabled
+        };
+        current
+            .transition_to(next)
+            .map_err(|_| DbError::IllegalStockTransition {
+                from: current,
+                to: next,
+            })?;
+
+        let row = if retry {
+            sqlx::query(
+                r#"
+                UPDATE stock_universe
+                SET state = 'REQUESTED',
+                    failure_code = NULL,
+                    isolated_from_signals = FALSE,
+                    retryable = TRUE,
+                    updated_at = now()
+                WHERE instrument_id = $1
+                RETURNING instrument_id, display_name, state, generation, last_observed_date,
+                          observed_sessions, isolated_from_signals, failure_code, retryable,
+                          raw_manifest_sha256, parquet_sha256, created_at, updated_at
+                "#,
+            )
+            .bind(instrument_id)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE stock_universe
+                SET state = 'DISABLED',
+                    retryable = FALSE,
+                    updated_at = now()
+                WHERE instrument_id = $1
+                RETURNING instrument_id, display_name, state, generation, last_observed_date,
+                          observed_sessions, isolated_from_signals, failure_code, retryable,
+                          raw_manifest_sha256, parquet_sha256, created_at, updated_at
+                "#,
+            )
+            .bind(instrument_id)
+            .fetch_one(&mut *tx)
+            .await?
+        };
+
+        let stock = map_stock_universe(&row)?;
+        tx.commit().await?;
+        Ok(stock)
+    }
+
+    pub async fn publish_stock_signal_snapshot(
+        &self,
+        as_of: NaiveDate,
+        universe_sha256: &str,
+        content_sha256: &str,
+        rows_json: &JsonValue,
+        exclusions_json: &JsonValue,
+    ) -> Result<StockSignalSnapshotRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO stock_signal_snapshots (
+                as_of, universe_sha256, content_sha256, rows_json, exclusions_json
+            )
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (content_sha256) DO UPDATE
+            SET as_of = EXCLUDED.as_of,
+                universe_sha256 = EXCLUDED.universe_sha256,
+                rows_json = EXCLUDED.rows_json,
+                exclusions_json = EXCLUDED.exclusions_json
+            RETURNING snapshot_id, as_of, universe_sha256, content_sha256,
+                      rows_json, exclusions_json, published_at
+            "#,
+        )
+        .bind(as_of)
+        .bind(universe_sha256)
+        .bind(content_sha256)
+        .bind(rows_json)
+        .bind(exclusions_json)
+        .fetch_one(&self.pool)
+        .await?;
+        map_stock_signal_snapshot(&row)
+    }
+
+    pub async fn get_latest_stock_signal_snapshot(
+        &self,
+    ) -> Result<Option<StockSignalSnapshotRow>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT snapshot_id, as_of, universe_sha256, content_sha256,
+                   rows_json, exclusions_json, published_at
+            FROM stock_signal_snapshots
+            ORDER BY as_of DESC, published_at DESC, snapshot_id DESC
+            LIMIT 1
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(map_stock_signal_snapshot).transpose()
+    }
+
+    // -----------------------------------------------------------------
+    // 5. Manual live journal
+    // -----------------------------------------------------------------
+
+    pub async fn insert_live_journal_plan(
+        &self,
+        publication_id: Option<Uuid>,
+        account_type: &str,
+        execution_date: NaiveDate,
+        order_sheet_json: &JsonValue,
+    ) -> Result<LiveJournalEntryRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO live_journal_entries (
+                publication_id, account_type, execution_date, status, order_sheet_json
+            )
+            VALUES ($1, $2, $3, 'PLANNED', $4)
+            RETURNING journal_id, publication_id, account_type, execution_date, status,
+                      order_sheet_json, reconciliation_json, created_at, reconciled_at
+            "#,
+        )
+        .bind(publication_id)
+        .bind(account_type)
+        .bind(execution_date)
+        .bind(order_sheet_json)
+        .fetch_one(&self.pool)
+        .await?;
+        map_live_journal_entry(&row)
+    }
+
+    pub async fn save_live_journal_reconciliation(
+        &self,
+        journal_id: Uuid,
+        reconciliation_json: &JsonValue,
+    ) -> Result<LiveJournalEntryRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE live_journal_entries
+            SET status = 'RECONCILED',
+                reconciliation_json = $2,
+                reconciled_at = now()
+            WHERE journal_id = $1
+            RETURNING journal_id, publication_id, account_type, execution_date, status,
+                      order_sheet_json, reconciliation_json, created_at, reconciled_at
+            "#,
+        )
+        .bind(journal_id)
+        .bind(reconciliation_json)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_live_journal_entry(&row)
+    }
+
+    pub async fn get_live_journal_entry(
+        &self,
+        journal_id: Uuid,
+    ) -> Result<Option<LiveJournalEntryRow>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT journal_id, publication_id, account_type, execution_date, status,
+                   order_sheet_json, reconciliation_json, created_at, reconciled_at
+            FROM live_journal_entries
+            WHERE journal_id = $1
+            "#,
+        )
+        .bind(journal_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(map_live_journal_entry).transpose()
+    }
+
+    pub async fn list_live_journal_entries(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<LiveJournalEntryRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT journal_id, publication_id, account_type, execution_date, status,
+                   order_sheet_json, reconciliation_json, created_at, reconciled_at
+            FROM live_journal_entries
+            ORDER BY execution_date DESC, created_at DESC, journal_id DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(non_negative_limit(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_live_journal_entry).collect()
+    }
+
+    // -----------------------------------------------------------------
+    // 6. VTS app-role boundary
+    // -----------------------------------------------------------------
+
+    pub async fn get_vts_control(&self) -> Result<VtsControlRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kill_switch, account_fingerprint, price_mode, limit_buffer_bps,
+                   min_dispersed_nav_krw, max_concentrated_positions,
+                   max_account_nav_krw, max_single_order_krw,
+                   max_daily_turnover_bps, max_daily_orders, max_reference_gap_bps,
+                   updated_at
+            FROM vts_control
+            WHERE id = 1
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_vts_control(&row)
+    }
+
+    /// Updates only the `vts_control` columns granted to the `app` role.
+    /// `id` and `account_fingerprint` remain `vts_executor`-owned.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_vts_control(
+        &self,
+        kill_switch: bool,
+        price_mode: &str,
+        limit_buffer_bps: i32,
+        min_dispersed_nav_krw: i64,
+        max_concentrated_positions: i32,
+        max_account_nav_krw: Option<i64>,
+        max_single_order_krw: Option<i64>,
+        max_daily_turnover_bps: Option<i32>,
+        max_daily_orders: Option<i32>,
+        max_reference_gap_bps: Option<i32>,
+    ) -> Result<VtsControlRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE vts_control
+            SET kill_switch = $1,
+                price_mode = $2,
+                limit_buffer_bps = $3,
+                min_dispersed_nav_krw = $4,
+                max_concentrated_positions = $5,
+                max_account_nav_krw = $6,
+                max_single_order_krw = $7,
+                max_daily_turnover_bps = $8,
+                max_daily_orders = $9,
+                max_reference_gap_bps = $10,
+                updated_at = now()
+            WHERE id = 1
+            RETURNING id, kill_switch, account_fingerprint, price_mode, limit_buffer_bps,
+                      min_dispersed_nav_krw, max_concentrated_positions,
+                      max_account_nav_krw, max_single_order_krw,
+                      max_daily_turnover_bps, max_daily_orders, max_reference_gap_bps,
+                      updated_at
+            "#,
+        )
+        .bind(kill_switch)
+        .bind(price_mode)
+        .bind(limit_buffer_bps)
+        .bind(min_dispersed_nav_krw)
+        .bind(max_concentrated_positions)
+        .bind(max_account_nav_krw)
+        .bind(max_single_order_krw)
+        .bind(max_daily_turnover_bps)
+        .bind(max_daily_orders)
+        .bind(max_reference_gap_bps)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_vts_control(&row)
+    }
+
+    pub async fn get_latest_vts_account_snapshot(
+        &self,
+    ) -> Result<Option<VtsAccountSnapshotRow>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT snapshot_id, observed_at, read_state, net_asset_krw, deposit_krw,
+                   holdings_json, error_code
+            FROM vts_account_snapshots
+            ORDER BY observed_at DESC, snapshot_id DESC
+            LIMIT 1
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(map_vts_account_snapshot).transpose()
+    }
+
+    /// Inserts exactly the 10 `vts_order_intents` columns granted to `app`.
+    /// `status` and `cancel_requested` rely on their DB defaults
+    /// (`APPROVED`, `FALSE`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_vts_order_intent(
+        &self,
+        intent_id: Uuid,
+        publication_id: Uuid,
+        strategy_id: &str,
+        as_of: NaiveDate,
+        execution_date: NaiveDate,
+        target_snapshot_sha256: &str,
+        targets_json: &JsonValue,
+        price_mode: &str,
+        limit_buffer_bps: i32,
+        approved_at: DateTime<Utc>,
+    ) -> Result<VtsOrderIntentRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO vts_order_intents (
+                intent_id, publication_id, strategy_id, as_of, execution_date,
+                target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps,
+                approved_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            RETURNING intent_id, publication_id, strategy_id, as_of, execution_date,
+                      target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps,
+                      status, cancel_requested, approved_at, claimed_at, completed_at,
+                      error_code
+            "#,
+        )
+        .bind(intent_id)
+        .bind(publication_id)
+        .bind(strategy_id)
+        .bind(as_of)
+        .bind(execution_date)
+        .bind(target_snapshot_sha256)
+        .bind(targets_json)
+        .bind(price_mode)
+        .bind(limit_buffer_bps)
+        .bind(approved_at)
+        .fetch_one(&self.pool)
+        .await?;
+        map_vts_order_intent(&row)
+    }
+
+    /// Sets only the `cancel_requested` column granted to `app`.
+    pub async fn request_vts_intent_cancel(&self, intent_id: Uuid) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE vts_order_intents
+            SET cancel_requested = TRUE
+            WHERE intent_id = $1
+            RETURNING intent_id
+            "#,
+        )
+        .bind(intent_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn list_vts_order_intents(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<VtsOrderIntentRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT intent_id, publication_id, strategy_id, as_of, execution_date,
+                   target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps,
+                   status, cancel_requested, approved_at, claimed_at, completed_at,
+                   error_code
+            FROM vts_order_intents
+            ORDER BY approved_at DESC, intent_id DESC
+            LIMIT $1
+            "#,
+        )
+        .bind(non_negative_limit(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_vts_order_intent).collect()
+    }
+
+    pub async fn list_vts_order_legs_for_intent(
+        &self,
+        intent_id: Uuid,
+    ) -> Result<Vec<VtsOrderLegPublicRow>, DbError> {
+        let rows = sqlx::query(VtsOrderLegPublicRow::SELECT_SQL)
+            .bind(intent_id)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(map_vts_order_leg_public).collect()
+    }
+}
+
+fn non_negative_limit(limit: i64) -> i64 {
+    limit.max(0)
+}
+
+fn parse_stock_state(state: &str) -> Result<StockMembershipState, DbError> {
+    match state {
+        "REQUESTED" => Ok(StockMembershipState::Requested),
+        "VALIDATING" => Ok(StockMembershipState::Validating),
+        "BACKFILLING" => Ok(StockMembershipState::Backfilling),
+        "MATERIALIZING" => Ok(StockMembershipState::Materializing),
+        "READY" => Ok(StockMembershipState::Ready),
+        "INSUFFICIENT_HISTORY" => Ok(StockMembershipState::InsufficientHistory),
+        "FAILED" => Ok(StockMembershipState::Failed),
+        "DISABLED" => Ok(StockMembershipState::Disabled),
+        other => Err(DbError::InvalidStockState(other.to_owned())),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Row structs
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnerAuthStateRow {
+    pub failed_attempts: i32,
+    pub locked_until: Option<DateTime<Utc>>,
+    pub last_accepted_totp_step: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnerSessionRow {
+    pub session_hash: Vec<u8>,
+    pub csrf_hash: Vec<u8>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub totp_stepup_until: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEventRow {
+    pub event_id: i64,
+    pub category: String,
+    pub action: String,
+    pub outcome: String,
+    pub detail_code: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectorRunRow {
+    pub run_id: Uuid,
+    pub scope: String,
+    pub from_date: Option<NaiveDate>,
+    pub to_date: Option<NaiveDate>,
+    pub status: String,
+    pub kis_get_count: i32,
+    pub ksd_halt_code: Option<String>,
+    pub error_code: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRunRow {
+    pub backup_id: Uuid,
+    pub backup_date_kst: NaiveDate,
+    pub status: String,
+    pub pg_dump_sha256: Option<String>,
+    pub pg_restore_verified: bool,
+    pub files_sha256_verified: bool,
+    pub total_backup_bytes: i64,
+    pub free_disk_bytes: i64,
+    pub pruned_sets: i32,
+    pub error_code: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Etf11PublicationRow {
+    pub publication_id: Uuid,
+    pub as_of: NaiveDate,
+    pub strategy_id: String,
+    pub strategy_version: String,
+    pub cash_weight_ppm: i32,
+    pub targets_json: JsonValue,
+    pub portfolio_reasons_json: JsonValue,
+    pub data_manifest_sha256: String,
+    pub target_snapshot_sha256: String,
+    pub is_current: bool,
+    pub published_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewEtf11Publication {
+    pub as_of: NaiveDate,
+    pub strategy_id: String,
+    pub strategy_version: String,
+    pub cash_weight_ppm: i32,
+    pub targets_json: JsonValue,
+    pub portfolio_reasons_json: JsonValue,
+    pub data_manifest_sha256: String,
+    pub target_snapshot_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockUniverseRow {
+    pub instrument_id: String,
+    pub display_name: String,
+    pub state: String,
+    pub generation: i64,
+    pub last_observed_date: Option<NaiveDate>,
+    pub observed_sessions: i32,
+    pub isolated_from_signals: bool,
+    pub failure_code: Option<String>,
+    pub retryable: bool,
+    pub raw_manifest_sha256: Option<String>,
+    pub parquet_sha256: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockSignalSnapshotRow {
+    pub snapshot_id: Uuid,
+    pub as_of: NaiveDate,
+    pub universe_sha256: String,
+    pub content_sha256: String,
+    pub rows_json: JsonValue,
+    pub exclusions_json: JsonValue,
+    pub published_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveJournalEntryRow {
+    pub journal_id: Uuid,
+    pub publication_id: Option<Uuid>,
+    pub account_type: String,
+    pub execution_date: NaiveDate,
+    pub status: String,
+    pub order_sheet_json: JsonValue,
+    pub reconciliation_json: Option<JsonValue>,
+    pub created_at: DateTime<Utc>,
+    pub reconciled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VtsControlRow {
+    pub id: i16,
+    pub kill_switch: bool,
+    pub account_fingerprint: Option<String>,
+    pub price_mode: String,
+    pub limit_buffer_bps: i32,
+    pub min_dispersed_nav_krw: i64,
+    pub max_concentrated_positions: i32,
+    pub max_account_nav_krw: Option<i64>,
+    pub max_single_order_krw: Option<i64>,
+    pub max_daily_turnover_bps: Option<i32>,
+    pub max_daily_orders: Option<i32>,
+    pub max_reference_gap_bps: Option<i32>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VtsAccountSnapshotRow {
+    pub snapshot_id: Uuid,
+    pub observed_at: DateTime<Utc>,
+    pub read_state: String,
+    pub net_asset_krw: i64,
+    pub deposit_krw: i64,
+    pub holdings_json: JsonValue,
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VtsOrderIntentRow {
+    pub intent_id: Uuid,
+    pub publication_id: Uuid,
+    pub strategy_id: String,
+    pub as_of: NaiveDate,
+    pub execution_date: NaiveDate,
+    pub target_snapshot_sha256: String,
+    pub targets_json: JsonValue,
+    pub price_mode: String,
+    pub limit_buffer_bps: i32,
+    pub status: String,
+    pub cancel_requested: bool,
+    pub approved_at: DateTime<Utc>,
+    pub claimed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub error_code: Option<String>,
+}
+
+/// Non-identifying view of `vts_order_legs` for the `app` role.
+///
+/// The four broker order identity columns are intentionally not selected and
+/// the `app` role has no column-level SELECT grant for them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VtsOrderLegPublicRow {
+    pub leg_id: Uuid,
+    pub intent_id: Uuid,
+    pub sequence_no: i32,
+    pub side: String,
+    pub symbol: String,
+    pub planned_qty: i64,
+    pub limit_price_krw: i64,
+    pub filled_qty: i64,
+    /// Exact `NUMERIC(18, 4)` decimal rendered as text.
+    pub avg_fill_price_krw: Option<String>,
+    pub cancelled_qty: i64,
+    pub remaining_qty: i64,
+    pub rejected_qty: i64,
+    pub state: String,
+    pub reconciliation_state: String,
+    pub error_code: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// The exact 16-column SELECT granted to `app` on `vts_order_legs`.
+pub const VTS_ORDER_LEG_PUBLIC_SELECT_SQL: &str = r#"
+SELECT
+    leg_id,
+    intent_id,
+    sequence_no,
+    side,
+    symbol,
+    planned_qty,
+    limit_price_krw,
+    filled_qty,
+    avg_fill_price_krw::TEXT AS avg_fill_price_krw,
+    cancelled_qty,
+    remaining_qty,
+    rejected_qty,
+    state,
+    reconciliation_state,
+    error_code,
+    updated_at
+FROM vts_order_legs
+WHERE intent_id = $1
+ORDER BY sequence_no ASC
+"#;
+
+impl VtsOrderLegPublicRow {
+    pub const SELECT_SQL: &'static str = VTS_ORDER_LEG_PUBLIC_SELECT_SQL;
+}
+
+// ---------------------------------------------------------------------
+// Row mapping
+// ---------------------------------------------------------------------
+
+fn map_owner_auth_state(row: &PgRow) -> Result<OwnerAuthStateRow, DbError> {
+    Ok(OwnerAuthStateRow {
+        failed_attempts: row.try_get("failed_attempts")?,
+        locked_until: row.try_get("locked_until")?,
+        last_accepted_totp_step: row.try_get("last_accepted_totp_step")?,
+    })
+}
+
+fn map_owner_session(row: &PgRow) -> Result<OwnerSessionRow, DbError> {
+    Ok(OwnerSessionRow {
+        session_hash: row.try_get("session_hash")?,
+        csrf_hash: row.try_get("csrf_hash")?,
+        created_at: row.try_get("created_at")?,
+        last_seen_at: row.try_get("last_seen_at")?,
+        expires_at: row.try_get("expires_at")?,
+        totp_stepup_until: row.try_get("totp_stepup_until")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+fn map_audit_event(row: &PgRow) -> Result<AuditEventRow, DbError> {
+    Ok(AuditEventRow {
+        event_id: row.try_get("event_id")?,
+        category: row.try_get("category")?,
+        action: row.try_get("action")?,
+        outcome: row.try_get("outcome")?,
+        detail_code: row.try_get("detail_code")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn map_collector_run(row: &PgRow) -> Result<CollectorRunRow, DbError> {
+    Ok(CollectorRunRow {
+        run_id: row.try_get("run_id")?,
+        scope: row.try_get("scope")?,
+        from_date: row.try_get("from_date")?,
+        to_date: row.try_get("to_date")?,
+        status: row.try_get("status")?,
+        kis_get_count: row.try_get("kis_get_count")?,
+        ksd_halt_code: row.try_get("ksd_halt_code")?,
+        error_code: row.try_get("error_code")?,
+        started_at: row.try_get("started_at")?,
+        finished_at: row.try_get("finished_at")?,
+    })
+}
+
+fn map_backup_run(row: &PgRow) -> Result<BackupRunRow, DbError> {
+    Ok(BackupRunRow {
+        backup_id: row.try_get("backup_id")?,
+        backup_date_kst: row.try_get("backup_date_kst")?,
+        status: row.try_get("status")?,
+        pg_dump_sha256: row.try_get("pg_dump_sha256")?,
+        pg_restore_verified: row.try_get("pg_restore_verified")?,
+        files_sha256_verified: row.try_get("files_sha256_verified")?,
+        total_backup_bytes: row.try_get("total_backup_bytes")?,
+        free_disk_bytes: row.try_get("free_disk_bytes")?,
+        pruned_sets: row.try_get("pruned_sets")?,
+        error_code: row.try_get("error_code")?,
+        started_at: row.try_get("started_at")?,
+        finished_at: row.try_get("finished_at")?,
+    })
+}
+
+fn map_etf11_publication(row: &PgRow) -> Result<Etf11PublicationRow, DbError> {
+    Ok(Etf11PublicationRow {
+        publication_id: row.try_get("publication_id")?,
+        as_of: row.try_get("as_of")?,
+        strategy_id: row.try_get("strategy_id")?,
+        strategy_version: row.try_get("strategy_version")?,
+        cash_weight_ppm: row.try_get("cash_weight_ppm")?,
+        targets_json: row.try_get("targets_json")?,
+        portfolio_reasons_json: row.try_get("portfolio_reasons_json")?,
+        data_manifest_sha256: row.try_get("data_manifest_sha256")?,
+        target_snapshot_sha256: row.try_get("target_snapshot_sha256")?,
+        is_current: row.try_get("is_current")?,
+        published_at: row.try_get("published_at")?,
+    })
+}
+
+fn map_stock_universe(row: &PgRow) -> Result<StockUniverseRow, DbError> {
+    Ok(StockUniverseRow {
+        instrument_id: row.try_get("instrument_id")?,
+        display_name: row.try_get("display_name")?,
+        state: row.try_get("state")?,
+        generation: row.try_get("generation")?,
+        last_observed_date: row.try_get("last_observed_date")?,
+        observed_sessions: row.try_get("observed_sessions")?,
+        isolated_from_signals: row.try_get("isolated_from_signals")?,
+        failure_code: row.try_get("failure_code")?,
+        retryable: row.try_get("retryable")?,
+        raw_manifest_sha256: row.try_get("raw_manifest_sha256")?,
+        parquet_sha256: row.try_get("parquet_sha256")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn map_stock_signal_snapshot(row: &PgRow) -> Result<StockSignalSnapshotRow, DbError> {
+    Ok(StockSignalSnapshotRow {
+        snapshot_id: row.try_get("snapshot_id")?,
+        as_of: row.try_get("as_of")?,
+        universe_sha256: row.try_get("universe_sha256")?,
+        content_sha256: row.try_get("content_sha256")?,
+        rows_json: row.try_get("rows_json")?,
+        exclusions_json: row.try_get("exclusions_json")?,
+        published_at: row.try_get("published_at")?,
+    })
+}
+
+fn map_live_journal_entry(row: &PgRow) -> Result<LiveJournalEntryRow, DbError> {
+    Ok(LiveJournalEntryRow {
+        journal_id: row.try_get("journal_id")?,
+        publication_id: row.try_get("publication_id")?,
+        account_type: row.try_get("account_type")?,
+        execution_date: row.try_get("execution_date")?,
+        status: row.try_get("status")?,
+        order_sheet_json: row.try_get("order_sheet_json")?,
+        reconciliation_json: row.try_get("reconciliation_json")?,
+        created_at: row.try_get("created_at")?,
+        reconciled_at: row.try_get("reconciled_at")?,
+    })
+}
+
+fn map_vts_control(row: &PgRow) -> Result<VtsControlRow, DbError> {
+    Ok(VtsControlRow {
+        id: row.try_get("id")?,
+        kill_switch: row.try_get("kill_switch")?,
+        account_fingerprint: row.try_get("account_fingerprint")?,
+        price_mode: row.try_get("price_mode")?,
+        limit_buffer_bps: row.try_get("limit_buffer_bps")?,
+        min_dispersed_nav_krw: row.try_get("min_dispersed_nav_krw")?,
+        max_concentrated_positions: row.try_get("max_concentrated_positions")?,
+        max_account_nav_krw: row.try_get("max_account_nav_krw")?,
+        max_single_order_krw: row.try_get("max_single_order_krw")?,
+        max_daily_turnover_bps: row.try_get("max_daily_turnover_bps")?,
+        max_daily_orders: row.try_get("max_daily_orders")?,
+        max_reference_gap_bps: row.try_get("max_reference_gap_bps")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn map_vts_account_snapshot(row: &PgRow) -> Result<VtsAccountSnapshotRow, DbError> {
+    Ok(VtsAccountSnapshotRow {
+        snapshot_id: row.try_get("snapshot_id")?,
+        observed_at: row.try_get("observed_at")?,
+        read_state: row.try_get("read_state")?,
+        net_asset_krw: row.try_get("net_asset_krw")?,
+        deposit_krw: row.try_get("deposit_krw")?,
+        holdings_json: row.try_get("holdings_json")?,
+        error_code: row.try_get("error_code")?,
+    })
+}
+
+fn map_vts_order_intent(row: &PgRow) -> Result<VtsOrderIntentRow, DbError> {
+    Ok(VtsOrderIntentRow {
+        intent_id: row.try_get("intent_id")?,
+        publication_id: row.try_get("publication_id")?,
+        strategy_id: row.try_get("strategy_id")?,
+        as_of: row.try_get("as_of")?,
+        execution_date: row.try_get("execution_date")?,
+        target_snapshot_sha256: row.try_get("target_snapshot_sha256")?,
+        targets_json: row.try_get("targets_json")?,
+        price_mode: row.try_get("price_mode")?,
+        limit_buffer_bps: row.try_get("limit_buffer_bps")?,
+        status: row.try_get("status")?,
+        cancel_requested: row.try_get("cancel_requested")?,
+        approved_at: row.try_get("approved_at")?,
+        claimed_at: row.try_get("claimed_at")?,
+        completed_at: row.try_get("completed_at")?,
+        error_code: row.try_get("error_code")?,
+    })
+}
+
+fn map_vts_order_leg_public(row: &PgRow) -> Result<VtsOrderLegPublicRow, DbError> {
+    Ok(VtsOrderLegPublicRow {
+        leg_id: row.try_get("leg_id")?,
+        intent_id: row.try_get("intent_id")?,
+        sequence_no: row.try_get("sequence_no")?,
+        side: row.try_get("side")?,
+        symbol: row.try_get("symbol")?,
+        planned_qty: row.try_get("planned_qty")?,
+        limit_price_krw: row.try_get("limit_price_krw")?,
+        filled_qty: row.try_get("filled_qty")?,
+        avg_fill_price_krw: row.try_get("avg_fill_price_krw")?,
+        cancelled_qty: row.try_get("cancelled_qty")?,
+        remaining_qty: row.try_get("remaining_qty")?,
+        rejected_qty: row.try_get("rejected_qty")?,
+        state: row.try_get("state")?,
+        reconciliation_state: row.try_get("reconciliation_state")?,
+        error_code: row.try_get("error_code")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXPECTED_TABLES: [&str; 14] = [
+        "owner_auth_state",
+        "owner_sessions",
+        "audit_events",
+        "trading_calendar",
+        "collector_runs",
+        "backup_runs",
+        "etf11_publications",
+        "stock_universe",
+        "stock_signal_snapshots",
+        "live_journal_entries",
+        "vts_control",
+        "vts_account_snapshots",
+        "vts_order_intents",
+        "vts_order_legs",
+    ];
+
+    #[test]
+    fn init_schema_contains_14_tables_and_role_grants() {
+        assert_eq!(INIT_SCHEMA_SQL.matches("CREATE TABLE ").count(), 14);
+        for table in EXPECTED_TABLES {
+            let marker = format!("CREATE TABLE {table} (");
+            assert!(
+                INIT_SCHEMA_SQL.contains(&marker),
+                "missing table declaration: {table}"
+            );
+        }
+
+        for grant in [
+            "GRANT ALL ON SCHEMA public TO migrator;",
+            "GRANT USAGE ON SCHEMA public TO app;",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON",
+            "GRANT SELECT, INSERT ON audit_events TO app;",
+            "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app;",
+            "GRANT SELECT ON vts_control, vts_account_snapshots, vts_order_intents TO app;",
+            "GRANT UPDATE (cancel_requested) ON vts_order_intents TO app;",
+            ") ON vts_order_legs TO app;",
+            "GRANT USAGE ON SCHEMA public TO vts_executor;",
+            "GRANT SELECT ON vts_control TO vts_executor;",
+            "GRANT UPDATE (account_fingerprint, updated_at) ON vts_control TO vts_executor;",
+        ] {
+            assert!(
+                INIT_SCHEMA_SQL.contains(grant),
+                "missing role grant fragment: {grant}"
+            );
+        }
+    }
+
+    #[test]
+    fn vts_order_leg_public_sql_omits_broker_identifiers() {
+        let sql = VtsOrderLegPublicRow::SELECT_SQL;
+        assert_eq!(sql, VTS_ORDER_LEG_PUBLIC_SELECT_SQL);
+
+        for forbidden in [
+            "broker_order_date",
+            "broker_branch_no",
+            "broker_order_no",
+            "broker_order_time",
+        ] {
+            assert!(
+                !sql.contains(forbidden),
+                "public VTS leg SQL must not select {forbidden}"
+            );
+        }
+
+        for required in [
+            "leg_id",
+            "intent_id",
+            "sequence_no",
+            "side",
+            "symbol",
+            "planned_qty",
+            "limit_price_krw",
+            "filled_qty",
+            "avg_fill_price_krw",
+            "cancelled_qty",
+            "remaining_qty",
+            "rejected_qty",
+            "state",
+            "reconciliation_state",
+            "error_code",
+            "updated_at",
+        ] {
+            assert!(
+                sql.contains(required),
+                "public VTS leg SQL missing granted column {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn db_error_stays_compact() {
+        assert!(std::mem::size_of::<DbError>() <= 128);
+    }
+}
