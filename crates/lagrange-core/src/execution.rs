@@ -299,6 +299,7 @@ pub fn plan_live_journal(
         );
         weights.insert(target.instrument_id.clone(), target.weight_ppm);
     }
+    let mut weight_sum: u64 = 0;
     for instrument in &instruments {
         if !closes_i64.contains_key(instrument) {
             return Err(ExecutionError::InvalidInput(format!(
@@ -306,6 +307,13 @@ pub fn plan_live_journal(
                 instrument
             )));
         }
+        weight_sum += u64::from(*weights.get(instrument).unwrap_or(&0));
+    }
+    if weight_sum + u64::from(signal.cash_ppm) != 1_000_000 {
+        return Err(ExecutionError::InvalidInput(format!(
+            "signal weights ({weight_sum}) + cash_ppm ({}) must equal 1000000",
+            signal.cash_ppm
+        )));
     }
 
     let mut holdings: BTreeMap<InstrumentId, u64> = BTreeMap::new();
@@ -1231,7 +1239,10 @@ pub fn plan_vts_rebalance(
         }
         weight_sum += u64::from(target.weight_ppm);
     }
-    if weight_sum + u64::from(signal.cash_ppm) > 1_000_000 {
+    if seen_targets.len() != KR_ETF_CORE_INSTRUMENTS.len() {
+        return Err(VtsBlockReason::InvalidSignal);
+    }
+    if weight_sum + u64::from(signal.cash_ppm) != 1_000_000 {
         return Err(VtsBlockReason::InvalidSignal);
     }
 
@@ -1919,6 +1930,35 @@ mod tests {
         assert_eq!(
             plan_vts_rebalance(
                 &overweight_signal,
+                &balance,
+                &VtsSafetyLimits::default(),
+                VtsPriceMode::PriorClose,
+                0,
+                0
+            ),
+            Err(VtsBlockReason::InvalidSignal)
+        );
+
+        let mut incomplete_signal = signal.clone();
+        incomplete_signal.targets.pop();
+        assert_eq!(
+            plan_vts_rebalance(
+                &incomplete_signal,
+                &balance,
+                &VtsSafetyLimits::default(),
+                VtsPriceMode::PriorClose,
+                0,
+                0
+            ),
+            Err(VtsBlockReason::InvalidSignal)
+        );
+
+        let mut under_allocated = signal.clone();
+        under_allocated.targets[0].weight_ppm = 500_000;
+        under_allocated.cash_ppm = 0;
+        assert_eq!(
+            plan_vts_rebalance(
+                &under_allocated,
                 &balance,
                 &VtsSafetyLimits::default(),
                 VtsPriceMode::PriorClose,

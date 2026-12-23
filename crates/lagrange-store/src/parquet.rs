@@ -27,7 +27,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
-use chrono::DateTime;
+use chrono::{DateTime, Datelike};
 use lagrange_core::domain::{
     ContentHash, Currency, DailyBar, FixedPoint, InstrumentId, KR_ETF_CORE_INSTRUMENTS, Price,
     TradingDate, UtcTimestamp,
@@ -406,6 +406,12 @@ impl ReadOnlyDataRoot {
                 .join("bars.parquet");
             let rows = self.read_bars_file(path)?;
             for row in rows {
+                if row.instrument_id != *instrument || row.trading_date.as_naive().year() != year {
+                    return Err(StoreError::invalid_row(format!(
+                        "partition mismatch in year={year} for {instrument}: got {} on {}",
+                        row.instrument_id, row.trading_date
+                    )));
+                }
                 let volume = u64::try_from(row.volume).map_err(|_| {
                     StoreError::invalid_row(format!(
                         "negative volume {} for {} on {}",
@@ -490,6 +496,14 @@ impl WritableDataRoot {
     ) -> Result<ContentHash, StoreError> {
         validate_market(market)?;
         validate_year(year)?;
+        for row in rows {
+            if row.instrument_id != *instrument || row.trading_date.as_naive().year() != year {
+                return Err(StoreError::invalid_row(format!(
+                    "row ({}, {}) does not match partition ({instrument}, year={year})",
+                    row.instrument_id, row.trading_date
+                )));
+            }
+        }
         let batch = bars_record_batch(rows)?;
         let dest = bars_partition_path(&self.root, market, instrument, year, version);
         write_curated_batch_atomic(&dest, bars_schema(), batch)
@@ -506,6 +520,14 @@ impl WritableDataRoot {
     ) -> Result<ContentHash, StoreError> {
         validate_market(market)?;
         validate_year(year)?;
+        for row in rows {
+            if row.instrument_id != *instrument || row.trading_date.as_naive().year() != year {
+                return Err(StoreError::invalid_row(format!(
+                    "row ({}, {}) does not match partition ({instrument}, year={year})",
+                    row.instrument_id, row.trading_date
+                )));
+            }
+        }
         let batch = adjusted_bars_record_batch(rows)?;
         let dest = adjusted_bars_partition_path(&self.root, market, instrument, year, version);
         write_curated_batch_atomic(&dest, adjusted_bars_schema(), batch)
@@ -944,13 +966,19 @@ fn write_curated_batch_atomic(
             .map_err(|e| io_err(format!("sync {}", tmp.display()), e))?;
         let bytes = fs::read(&tmp).map_err(|e| io_err(format!("read {}", tmp.display()), e))?;
         let content_hash = ContentHash::from_bytes(&bytes);
-        if dest.exists() {
-            return Err(StoreError::PartitionExists {
-                path: dest.to_path_buf(),
-            });
+        // Atomic link(2) fails with AlreadyExists without TOCTOU overwrite of an immutable version.
+        if let Err(e) = fs::hard_link(&tmp, dest) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(StoreError::PartitionExists {
+                    path: dest.to_path_buf(),
+                });
+            }
+            return Err(io_err(
+                format!("link {} -> {}", tmp.display(), dest.display()),
+                e,
+            ));
         }
-        fs::rename(&tmp, dest)
-            .map_err(|e| io_err(format!("rename {} -> {}", tmp.display(), dest.display()), e))?;
+        fs::remove_file(&tmp).map_err(|e| io_err(format!("unlink {}", tmp.display()), e))?;
         let parent_dir =
             File::open(parent).map_err(|e| io_err(format!("open dir {}", parent.display()), e))?;
         parent_dir

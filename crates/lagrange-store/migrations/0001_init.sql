@@ -272,11 +272,13 @@ GRANT ALL ON SCHEMA public TO migrator;
 -- app: lagrange-api 및 lagrange-collector 공용
 GRANT USAGE ON SCHEMA public TO app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
-	owner_auth_state, owner_sessions, audit_events,
+	owner_auth_state, owner_sessions,
 	trading_calendar, collector_runs, backup_runs,
 	etf11_publications, stock_universe, stock_signal_snapshots,
 	live_journal_entries
 TO app;
+-- audit_events는 append-only로 제한해 app Role이 감사 이력을 변조/삭제하지 못하게 차단한다.
+GRANT SELECT, INSERT ON audit_events TO app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app;
 
 -- app의 VTS 경계 권한: 제어 설정 변경 + APPROVED 의도 등록 + 취소 요청 + 비식별 조회만 허용
@@ -308,4 +310,10 @@ GRANT UPDATE (account_fingerprint, updated_at) ON vts_control TO vts_executor;
 GRANT SELECT, INSERT ON vts_account_snapshots TO vts_executor;
 GRANT SELECT ON vts_order_intents TO vts_executor;
 GRANT UPDATE (status, claimed_at, completed_at, error_code) ON vts_order_intents TO vts_executor;
-GRANT SELECT, INSERT, UPDATE ON vts_order_legs TO vts_executor;
+GRANT SELECT, INSERT ON vts_order_legs TO vts_executor;
+GRANT UPDATE (
+	filled_qty, avg_fill_price_krw, cancelled_qty, remaining_qty, rejected_qty,
+	state, reconciliation_state,
+	broker_order_date, broker_branch_no, broker_order_no, broker_order_time,
+	error_code, updated_at
+) ON vts_order_legs TO vts_executor;

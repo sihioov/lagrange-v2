@@ -362,6 +362,9 @@ fn validate_input(input: &StockV2AdmittedInput) -> Result<(), StockV2Error> {
     }
     let mut previous = None;
     for bar in &input.bars {
+        if bar.instrument_id != input.instrument_id {
+            return Err(StockV2Error::CanonicalizationFailed);
+        }
         if previous.is_some_and(|date| bar.trading_date <= date) {
             return Err(StockV2Error::UnsortedBars);
         }

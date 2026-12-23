@@ -188,11 +188,16 @@ impl TradingDate {
     }
 
     pub fn month_end_back(self, months: u32) -> Result<Self, DomainError> {
-        let month_index = self.0.year() * 12 + (self.0.month() as i32 - 1) - months as i32;
-        let year = month_index.div_euclid(12);
+        let month_index = i64::from(self.0.year())
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(i64::from(self.0.month() - 1)))
+            .and_then(|v| v.checked_sub(i64::from(months)))
+            .ok_or(DomainError::InvalidDate)?;
+        let year =
+            i32::try_from(month_index.div_euclid(12)).map_err(|_| DomainError::InvalidDate)?;
         let month = (month_index.rem_euclid(12) + 1) as u32;
         let (next_year, next_month) = if month == 12 {
-            (year + 1, 1)
+            (year.checked_add(1).ok_or(DomainError::InvalidDate)?, 1)
         } else {
             (year, month + 1)
         };
@@ -370,16 +375,31 @@ fn pow10_checked(n: u8) -> Option<i128> {
     10i128.checked_pow(u32::from(n))
 }
 
-fn round_div_half_even(num: i128, den: i128) -> i128 {
-    debug_assert!(den != 0);
-    let q = num / den;
-    let r = num % den;
+fn round_div_half_even(num: i128, den: i128) -> Result<i128, DomainError> {
+    if den == 0 {
+        return Err(DomainError::DivisionByZero);
+    }
+    let q = num
+        .checked_div(den)
+        .ok_or(DomainError::Overflow { operation: "div" })?;
+    let r = num
+        .checked_rem(den)
+        .ok_or(DomainError::Overflow { operation: "div" })?;
     let abs_r = r.unsigned_abs();
     let den_abs = den.unsigned_abs();
     let twice = abs_r.saturating_mul(2);
-    let sign = if (num < 0) != (den < 0) { -1 } else { 1 };
+    let sign = if (num < 0) != (den < 0) {
+        -1i128
+    } else {
+        1i128
+    };
     let round_up = twice > den_abs || (twice == den_abs && q % 2 != 0);
-    if round_up { q + sign } else { q }
+    if round_up {
+        q.checked_add(sign)
+            .ok_or(DomainError::Overflow { operation: "div" })
+    } else {
+        Ok(q)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -501,7 +521,7 @@ impl FixedPoint {
         }
         let factor = pow10(self.scale - new_scale);
         Ok(Self {
-            bits: round_div_half_even(self.bits, factor),
+            bits: round_div_half_even(self.bits, factor)?,
             scale: new_scale,
         })
     }
@@ -591,7 +611,7 @@ impl FixedPoint {
             (self.bits, den)
         };
         Ok(Self {
-            bits: round_div_half_even(num, den),
+            bits: round_div_half_even(num, den)?,
             scale: result_scale,
         })
     }
@@ -1136,6 +1156,13 @@ mod tests {
         assert_eq!(
             leap.month_end_back(1).unwrap(),
             TradingDate::parse("2024-02-29").unwrap()
+        );
+        assert_eq!(d.month_end_back(u32::MAX), Err(DomainError::InvalidDate));
+        assert_eq!(
+            FixedPoint::from_i128(i128::MIN, 0)
+                .unwrap()
+                .checked_div(FixedPoint::from_i128(-1, 0).unwrap(), 0),
+            Err(DomainError::Overflow { operation: "div" })
         );
     }
 

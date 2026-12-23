@@ -22,10 +22,14 @@ jobs:
       - name: Enforce compile-time isolation and anti-polars dependency graph
         run: |
           set -euo pipefail
-          ! cargo tree --workspace --edges all | awk '{print $1}' | grep -Eq '^polars(-|$)'
-          ! cargo tree -p lagrange-api -p lagrange-collector | awk '{print $1}' | grep -Eq '^kis-vts-executor$'
-          ! cargo tree -p lagrange-api | awk '{print $1}' | grep -Eq '^(reqwest|lagrange-collector)$'
-          ! cargo tree -p kis-vts-executor | awk '{print $1}' | grep -Eq '^(lagrange-store|arrow|parquet)$'
+          ALL_DEPS=$(cargo tree --workspace --edges all --prefix none --format "{p}" | awk '{print $1}' | sort -u)
+          ! printf '%s\n' "$ALL_DEPS" | grep -Eq '^polars(-|$)'
+          API_COLL_DEPS=$(cargo tree -p lagrange-api -p lagrange-collector --prefix none --format "{p}" | awk '{print $1}' | sort -u)
+          ! printf '%s\n' "$API_COLL_DEPS" | grep -Eq '^kis-vts-executor$'
+          API_DEPS=$(cargo tree -p lagrange-api --prefix none --format "{p}" | awk '{print $1}' | sort -u)
+          ! printf '%s\n' "$API_DEPS" | grep -Eq '^(reqwest|lagrange-collector)$'
+          VTS_DEPS=$(cargo tree -p kis-vts-executor --prefix none --format "{p}" | awk '{print $1}' | sort -u)
+          ! printf '%s\n' "$VTS_DEPS" | grep -Eq '^(lagrange-store|arrow|parquet)$'
 
       - name: Format check
         run: cargo fmt --all -- --check

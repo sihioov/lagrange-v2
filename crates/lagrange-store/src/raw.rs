@@ -516,7 +516,7 @@ pub fn verify_raw_manifest(
         let is_unterminated_last = unterminated_tail && index + 1 == segment_count;
         let entry: ManifestEntry = match serde_json::from_slice(line) {
             Ok(entry) => entry,
-            Err(_) if is_unterminated_last => continue,
+            Err(source) if is_unterminated_last && source.is_eof() => continue,
             Err(source) => {
                 return Err(RawStoreError::CorruptManifest {
                     path,
@@ -538,6 +538,32 @@ pub fn verify_raw_manifest(
         validate_scope_component("provider", &entry.provider)?;
         validate_scope_component("market", &entry.market)?;
         let dir = batch_dir(root, provider, market, entry.date, entry.batch_id);
+        let batch_meta_path = dir.join("batch.json");
+        let batch_meta_bytes = match fs::read(&batch_meta_path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RawStoreError::MissingFile {
+                    path: batch_meta_path,
+                });
+            }
+            Err(e) => return Err(io_err(format!("read {}", batch_meta_path.display()), e)),
+        };
+        let batch_meta: ManifestEntry =
+            serde_json::from_slice(&batch_meta_bytes).map_err(|source| {
+                RawStoreError::CorruptManifest {
+                    path: batch_meta_path.clone(),
+                    line: 1,
+                    source,
+                }
+            })?;
+        if batch_meta != entry {
+            return Err(RawStoreError::InvalidBatch {
+                reason: format!(
+                    "batch.json disagrees with manifest at {}",
+                    batch_meta_path.display()
+                ),
+            });
+        }
         for file in &entry.files {
             validate_file_name(&file.file_name)?;
             let file_path = dir.join(&file.file_name);

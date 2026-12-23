@@ -426,17 +426,21 @@ pub struct VtsExecutor<T: VtsHttpTransport> {
 `grep -Fq` 셸 문자열 검사 대신 Cargo 의존성 그래프 검사와 Rust 단위·통합 테스트로 강제한다.
 
 ```bash
-# 1) 워크스페이스 전체에서 polars 금지 (종료 코드 0이면 실패 처리)
-! cargo tree --workspace --edges all | awk '{print $1}' | grep -Eq '^polars(-|$)'
+# 1) 워크스페이스 전체에서 polars 금지 (--prefix none --format "{p}"로 트리 기호 제거 후 검사)
+ALL_DEPS=$(cargo tree --workspace --edges all --prefix none --format "{p}" | awk '{print $1}' | sort -u)
+! printf '%s\n' "$ALL_DEPS" | grep -Eq '^polars(-|$)'
 
 # 2) lagrange-api와 lagrange-collector가 kis-vts-executor를 직간접 의존하면 즉시 실패
-! cargo tree -p lagrange-api -p lagrange-collector | awk '{print $1}' | grep -Eq '^kis-vts-executor$'
+API_COLL_DEPS=$(cargo tree -p lagrange-api -p lagrange-collector --prefix none --format "{p}" | awk '{print $1}' | sort -u)
+! printf '%s\n' "$API_COLL_DEPS" | grep -Eq '^kis-vts-executor$'
 
 # 3) lagrange-api가 reqwest(외부 HTTP 클라이언트)나 lagrange-collector를 의존하면 즉시 실패
-! cargo tree -p lagrange-api | awk '{print $1}' | grep -Eq '^(reqwest|lagrange-collector)$'
+API_DEPS=$(cargo tree -p lagrange-api --prefix none --format "{p}" | awk '{print $1}' | sort -u)
+! printf '%s\n' "$API_DEPS" | grep -Eq '^(reqwest|lagrange-collector)$'
 
 # 4) kis-vts-executor가 lagrange-store, arrow, parquet를 의존하면 즉시 실패
-! cargo tree -p kis-vts-executor | awk '{print $1}' | grep -Eq '^(lagrange-store|arrow|parquet)$'
+VTS_DEPS=$(cargo tree -p kis-vts-executor --prefix none --format "{p}" | awk '{print $1}' | sort -u)
+! printf '%s\n' "$VTS_DEPS" | grep -Eq '^(lagrange-store|arrow|parquet)$'
 ```
 
 추가로 Rust 계약 테스트가 다음을 검증한다.
@@ -806,11 +810,13 @@ GRANT ALL ON SCHEMA public TO migrator;
 -- app: lagrange-api 및 lagrange-collector 공용
 GRANT USAGE ON SCHEMA public TO app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
-	owner_auth_state, owner_sessions, audit_events,
+	owner_auth_state, owner_sessions,
 	trading_calendar, collector_runs, backup_runs,
 	etf11_publications, stock_universe, stock_signal_snapshots,
 	live_journal_entries
 TO app;
+-- audit_events는 append-only로 제한해 app Role이 보안 감사 이력을 변조/삭제하지 못하게 차단한다.
+GRANT SELECT, INSERT ON audit_events TO app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app;
 
 -- app의 VTS 경계 권한: 제어 설정 변경 + APPROVED 의도 등록 + 취소 요청 + 비식별 조회만 허용
@@ -842,7 +848,13 @@ GRANT UPDATE (account_fingerprint, updated_at) ON vts_control TO vts_executor;
 GRANT SELECT, INSERT ON vts_account_snapshots TO vts_executor;
 GRANT SELECT ON vts_order_intents TO vts_executor;
 GRANT UPDATE (status, claimed_at, completed_at, error_code) ON vts_order_intents TO vts_executor;
-GRANT SELECT, INSERT, UPDATE ON vts_order_legs TO vts_executor;
+GRANT SELECT, INSERT ON vts_order_legs TO vts_executor;
+GRANT UPDATE (
+	filled_qty, avg_fill_price_krw, cancelled_qty, remaining_qty, rejected_qty,
+	state, reconciliation_state,
+	broker_order_date, broker_branch_no, broker_order_no, broker_order_time,
+	error_code, updated_at
+) ON vts_order_legs TO vts_executor;
 ```
 
 ### 4.3 구 DB 메타데이터 1회 이관 범위
