@@ -702,11 +702,7 @@ impl<T: HttpTransport> KisReadClient<T> {
             let reply = self
                 .get_channel(ReadChannel::DailyItemChartPrice, &query, None)
                 .await?;
-            if reply
-                .tr_cont
-                .as_deref()
-                .is_some_and(|marker| !marker.is_empty())
-            {
+            if reply.tr_cont.as_deref().is_some_and(is_continuation_marker) {
                 return Err(KisReadError::UnexpectedContinuation);
             }
             replies.push(reply);
@@ -731,11 +727,7 @@ impl<T: HttpTransport> KisReadClient<T> {
         let reply = self
             .get_channel(ReadChannel::InquirePrice, &query, None)
             .await?;
-        if reply
-            .tr_cont
-            .as_deref()
-            .is_some_and(|marker| !marker.is_empty())
-        {
+        if reply.tr_cont.as_deref().is_some_and(is_continuation_marker) {
             return Err(KisReadError::UnexpectedContinuation);
         }
         Ok(reply)
@@ -758,17 +750,12 @@ impl<T: HttpTransport> KisReadClient<T> {
             ("CTX_AREA_FK", ""),
             ("CTX_AREA_NK", ""),
         ];
-        let reply = self
-            .get_channel(ReadChannel::CheckHoliday, &query, None)
-            .await?;
-        if reply
-            .tr_cont
-            .as_deref()
-            .is_some_and(|marker| !marker.is_empty())
-        {
-            return Err(KisReadError::UnexpectedContinuation);
-        }
-        Ok(reply)
+        // KIS `chk-holiday` (`CTCA0903R`) returns ~24 days per page and sets
+        // `tr_cont` to `M`/`F` when future months exist. KIS policy limits
+        // callers to one call per run, so this endpoint uses single-page
+        // semantics and never follows or rejects `tr_cont`.
+        self.get_channel(ReadChannel::CheckHoliday, &query, None)
+            .await
     }
 
     pub async fn fetch_etf11_ksd_actions(
@@ -825,6 +812,10 @@ impl<T: HttpTransport> KisReadClient<T> {
         }
         Ok(pages)
     }
+}
+
+fn is_continuation_marker(marker: &str) -> bool {
+    matches!(marker.trim(), "M" | "F")
 }
 
 fn compact_date(date: TradingDate) -> String {
@@ -1207,6 +1198,59 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn holiday_calendar_accepts_single_page_continuation_header() {
+        let transport = FakeTransport::new(|request, _| {
+            if request.path == TOKEN_PATH {
+                return Ok(token_response());
+            }
+            Ok(ok_json(
+                r#"{"rt_cd":"0","output":[{"bass_dt":"20261223","opnd_yn":"Y"}]}"#,
+                Some("M"),
+            ))
+        });
+        let client = client(transport);
+        let date = TradingDate::parse("2026-12-23").unwrap();
+        let reply = client
+            .fetch_calendar_once(date)
+            .await
+            .expect("single-page holiday accepts tr_cont=M");
+        assert_eq!(reply.tr_cont.as_deref(), Some("M"));
+        let second = client.fetch_calendar_once(date).await.expect_err("quota");
+        assert!(matches!(second, KisReadError::HolidayQuotaExceeded));
+    }
+
+    #[tokio::test]
+    async fn daily_bars_and_reference_accept_terminal_d_e_and_reject_m_f() {
+        let transport = FakeTransport::new(|request, call| {
+            if request.path == TOKEN_PATH {
+                return Ok(token_response());
+            }
+            let marker = match call {
+                1 => Some("D"),
+                2 => Some("E"),
+                _ => Some("M"),
+            };
+            Ok(ok_json(&daily_body(), marker))
+        });
+        let client = client(transport);
+        let symbol = InstrumentId::parse("069500.KRX").expect("symbol");
+        let day = TradingDate::parse("2026-12-22").unwrap();
+        client
+            .fetch_reference_price(&symbol)
+            .await
+            .expect("tr_cont=D is terminal");
+        client
+            .fetch_daily_bars(&symbol, day, day, "1")
+            .await
+            .expect("tr_cont=E is terminal");
+        let err = client
+            .fetch_daily_bars(&symbol, day, day, "1")
+            .await
+            .expect_err("tr_cont=M fails closed");
+        assert!(matches!(err, KisReadError::UnexpectedContinuation));
     }
 
     #[tokio::test]
