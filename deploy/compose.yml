@@ -1,0 +1,310 @@
+# Lagrange v2 — single-host (14 GiB) production Compose deployment.
+#
+# Topology (docs/architecture/2026-12-23-rust-web-v2-architecture.md §6):
+#   * Always-on: nginx, postgres, lagrange-api (3 services).
+#   * One-shot: lagrange-collector (`profiles: ["collector"]`).
+#   * Opt-in:   kis-vts-executor  (`profiles: ["vts"]`).
+#   * ONLY nginx publishes a host port: 443:8443.
+#   * Images are built sequentially with COMPOSE_PARALLEL_LIMIT=1 and
+#     CARGO_BUILD_JOBS=2; base images are pinned by digest.
+#   * Secrets are Docker secrets backed by files under
+#     ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}; no plaintext secret
+#     appears in this file or in Git.
+#
+# Network note: `internal` is a Docker `internal: true` network (no gateway,
+# no internet egress). `edge` is a default bridge because Docker cannot publish
+# host ports through an `internal: true` network; only nginx publishes port 443
+# on it. lagrange-api attaches to `edge` solely so nginx can reach it and to
+# `internal` for postgres. lagrange-api mounts ZERO KIS/VTS secrets, has no KIS
+# client in its binary (lagrange-api never depends on reqwest or
+# lagrange-collector), and has no direct KIS egress path. Outbound egress is
+# confined to the profile-gated collector (`kis-egress`) and executor
+# (`vts-egress`), each of which also has a non-internal network only for its
+# single broker endpoint.
+
+name: lagrange-v2
+
+x-common-hardening: &common-hardening
+  init: true
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  nginx:
+    <<: *common-hardening
+    image: lagrange-v2-nginx:${LAGRANGE_TAG:-local}
+    build:
+      context: ..
+      dockerfile: deploy/nginx/Dockerfile
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      # The single host-published port of the whole stack.
+      - "443:8443"
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx:uid=101,gid=101,mode=0750
+      - /var/run:uid=101,gid=101,mode=0750
+    secrets:
+      - source: tls_cert
+        target: lagrange_tls_cert
+        uid: "101"
+        gid: "101"
+        mode: 0440
+      - source: tls_key
+        target: lagrange_tls_key
+        uid: "101"
+        gid: "101"
+        mode: 0440
+    networks: [edge]
+    depends_on:
+      lagrange-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  postgres:
+    # Pinned by digest: postgres:18.4
+    image: postgres@sha256:3a82e1f56c8f0f5616a11103ac3d47e632c3938698946a7ad26da0df1334744a
+    init: true
+    restart: unless-stopped
+    mem_limit: 1024m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      POSTGRES_DB: lagrange_v2
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_superuser_password
+    secrets:
+      - source: pg_superuser_password
+        target: pg_superuser_password
+        uid: "999"
+        gid: "999"
+        mode: 0440
+    volumes:
+      # PG 18 keeps data in a major-version subdirectory; mount the parent.
+      - pgdata_v2:/var/lib/postgresql
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lagrange_v2"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  lagrange-api:
+    <<: *common-hardening
+    image: lagrange-v2-api:${LAGRANGE_TAG:-local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BIN_NAME: lagrange-api
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+    user: "10001:${LAGRANGE_GID:-10001}"
+    restart: unless-stopped
+    mem_limit: 512m
+    tmpfs:
+      - /tmp
+    environment:
+      APP_ADDR: "0.0.0.0:8080"
+      DB_HOST: postgres
+      DB_NAME: lagrange_v2
+      DB_USER: app
+      DB_PASSWORD_FILE: /run/secrets/db_app_password
+      OWNER_AUTH_FILE: /run/secrets/owner_auth.json
+      DATA_ROOT: /var/lib/lagrange/data
+      VTS_ENABLED: ${VTS_ENABLED:-false}
+    secrets:
+      - source: db_app_password
+        target: db_app_password
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+      - source: owner_auth_json
+        target: owner_auth.json
+        uid: "10001"
+        gid: "10001"
+        mode: 0440
+    volumes:
+      # Read-only: the API never mutates the shared data root and holds no KIS
+      # or VTS credentials.
+      - /var/lib/lagrange/data:/var/lib/lagrange/data:ro
+    networks: [edge, internal]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # The minimal Rust image carries no wget/curl; use the binary's built-in
+      # local health probe.
+      test: ["CMD-SHELL", "/usr/local/bin/lagrange-api --healthcheck || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  lagrange-collector:
+    <<: *common-hardening
+    profiles: ["collector"]
+    image: lagrange-v2-collector:${LAGRANGE_TAG:-local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BIN_NAME: lagrange-collector
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+    user: "10001:${LAGRANGE_GID:-10001}"
+    restart: "no"
+    mem_limit: 1024m
+    tmpfs:
+      - /tmp
+    environment:
+      DB_HOST: postgres
+      DB_NAME: lagrange_v2
+      DB_USER: app
+      DB_PASSWORD_FILE: /run/secrets/db_app_password
+      KIS_READ_APP_KEY_FILE: /run/secrets/kis_read_app_key
+      KIS_READ_APP_SECRET_FILE: /run/secrets/kis_read_app_secret
+      DATA_ROOT: /var/lib/lagrange/data
+    secrets:
+      - source: db_app_password
+        target: db_app_password
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+      - source: kis_read_app_key
+        target: kis_read_app_key
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+      - source: kis_read_app_secret
+        target: kis_read_app_secret
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+    volumes:
+      - /var/lib/lagrange/data:/var/lib/lagrange/data:rw
+    networks: [internal, kis-egress]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  kis-vts-executor:
+    <<: *common-hardening
+    profiles: ["vts"]
+    image: lagrange-v2-vts:${LAGRANGE_TAG:-local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        BIN_NAME: kis-vts-executor
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+    # Dedicated UID/GID isolated from the data-root owner (10001).
+    user: "10002:10002"
+    restart: unless-stopped
+    mem_limit: 256m
+    tmpfs:
+      - /tmp
+    environment:
+      DB_HOST: postgres
+      DB_NAME: lagrange_v2
+      DB_USER: vts_executor
+      DB_PASSWORD_FILE: /run/secrets/db_vts_password
+      KIS_VTS_APP_KEY_FILE: /run/secrets/kis_vts_app_key
+      KIS_VTS_APP_SECRET_FILE: /run/secrets/kis_vts_app_secret
+      KIS_VTS_CANO_FILE: /run/secrets/kis_vts_cano
+      KIS_VTS_ACNT_PRDT_CD_FILE: /run/secrets/kis_vts_acnt_prdt_cd
+      VTS_KILL_FILE: /run/vts-kill/executor.kill
+      VTS_TICK_SECONDS: "60"
+    secrets:
+      - source: db_vts_password
+        target: db_vts_password
+        uid: "10002"
+        gid: "10002"
+        mode: 0400
+      - source: kis_vts_app_key
+        target: kis_vts_app_key
+        uid: "10002"
+        gid: "10002"
+        mode: 0400
+      - source: kis_vts_app_secret
+        target: kis_vts_app_secret
+        uid: "10002"
+        gid: "10002"
+        mode: 0400
+      - source: kis_vts_cano
+        target: kis_vts_cano
+        uid: "10002"
+        gid: "10002"
+        mode: 0400
+      - source: kis_vts_acnt_prdt_cd
+        target: kis_vts_acnt_prdt_cd
+        uid: "10002"
+        gid: "10002"
+        mode: 0400
+    volumes:
+      # Kill-switch flag directory only. The Parquet data root is NEVER mounted
+      # into the executor.
+      - /var/lib/lagrange-v2/vts-kill:/run/vts-kill:ro
+    networks: [internal, vts-egress]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+networks:
+  # Default bridge: Docker requires a non-internal network for published
+  # ports. Only nginx publishes 443, and only nginx and lagrange-api join it.
+  edge: {}
+  # No gateway and no external egress; postgres is reachable only here.
+  internal:
+    internal: true
+  # Read-only KIS market-data egress, used only by the one-shot collector.
+  kis-egress: {}
+  # Isolated VTS mock-trading egress, used only by the opt-in executor.
+  vts-egress: {}
+
+volumes:
+  pgdata_v2: {}
+
+secrets:
+  pg_superuser_password:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/pg_superuser_password
+  db_migrator_password:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/db_migrator_password
+  db_app_password:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/db_app_password
+  db_vts_password:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/db_vts_password
+  owner_auth_json:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/owner_auth.json
+  kis_read_app_key:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/kis_read_app_key
+  kis_read_app_secret:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/kis_read_app_secret
+  kis_vts_app_key:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/kis_vts_app_key
+  kis_vts_app_secret:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/kis_vts_app_secret
+  kis_vts_cano:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/kis_vts_cano
+  kis_vts_acnt_prdt_cd:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/kis_vts_acnt_prdt_cd
+  tls_cert:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/tls_cert
+  tls_key:
+    file: ${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}/tls_key
