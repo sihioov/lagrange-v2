@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  isolation-and-workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+
+      - name: Enforce compile-time isolation and anti-polars dependency graph
+        run: |
+          set -euo pipefail
+          ! cargo tree --workspace --edges all | awk '{print $1}' | grep -Eq '^polars(-|$)'
+          ! cargo tree -p lagrange-api -p lagrange-collector | awk '{print $1}' | grep -Eq '^kis-vts-executor$'
+          ! cargo tree -p lagrange-api | awk '{print $1}' | grep -Eq '^(reqwest|lagrange-collector)$'
+          ! cargo tree -p kis-vts-executor | awk '{print $1}' | grep -Eq '^(lagrange-store|arrow|parquet)$'
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace

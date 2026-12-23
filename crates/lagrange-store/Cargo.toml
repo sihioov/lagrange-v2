@@ -1,0 +1,20 @@
+[package]
+name = "lagrange-store"
+description = "Raw and Curated Parquet storage (arrow/parquet) and PostgreSQL app-role repositories for Lagrange v2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arrow.workspace = true
+chrono.workspace = true
+fs2.workspace = true
+lagrange-core = { path = "../lagrange-core" }
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
