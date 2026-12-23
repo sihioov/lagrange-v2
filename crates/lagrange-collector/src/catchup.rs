@@ -430,12 +430,6 @@ async fn run_catchup_inner<T: HttpTransport>(
         .await?
         .map(TradingDate::from_naive)
         .ok_or(CatchupError::MissingData("etf11_as_of"))?;
-    let stock_ceiling = etf11_as_of.checked_add_days(-1)?;
-    let stock_v2_as_of = repo
-        .latest_open_trading_date(stock_ceiling.as_naive())
-        .await?
-        .map(TradingDate::from_naive)
-        .ok_or(CatchupError::MissingData("stock_v2_as_of"))?;
 
     let mut summary = CatchUpSummary {
         scope: request.scope,
@@ -450,6 +444,12 @@ async fn run_catchup_inner<T: HttpTransport>(
         run_etf11_phase(root, repo, client, etf11_as_of, &mut summary).await?;
     }
     if request.scope.includes_stock_v2() {
+        let stock_ceiling = etf11_as_of.checked_add_days(-1)?;
+        let stock_v2_as_of = repo
+            .latest_open_trading_date(stock_ceiling.as_naive())
+            .await?
+            .map(TradingDate::from_naive)
+            .ok_or(CatchupError::MissingData("stock_v2_as_of"))?;
         run_stock_v2_phase(root, repo, client, stock_v2_as_of, &mut summary).await?;
     }
     summary.kis_get_count = client.kis_get_count();
@@ -467,7 +467,14 @@ async fn refresh_calendar_if_needed<T: HttpTransport>(
     if latest.is_some_and(|date| date >= ceiling.as_naive()) {
         return Ok(());
     }
-    let reply = client.fetch_calendar_once(today).await?;
+    // On a cold database, query starting 7 days before today so one single-page
+    // `chk-holiday` response (~24 days) covers T-1 (Stock V2) as well as today.
+    let base_date = if latest.is_none() {
+        today.checked_add_days(-7)?
+    } else {
+        today
+    };
+    let reply = client.fetch_calendar_once(base_date).await?;
     let rows = parse_calendar_response(&reply.body)?;
     let raw_hash = ContentHash::from_bytes(&reply.body);
     let entry = root.commit_raw_batch(
@@ -497,32 +504,34 @@ async fn run_etf11_phase<T: HttpTransport>(
         .latest_etf11_as_of()
         .await?
         .map(TradingDate::from_naive);
-    let last = match (last_curated, last_db) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (Some(date), None) | (None, Some(date)) => Some(date),
-        (None, None) => None,
-    };
-    let start = match last {
-        Some(date) => date.checked_add_days(1)?,
-        None => as_of,
-    };
-    if start > as_of {
-        return Ok(());
-    }
-    let open_dates = repo
-        .open_trading_dates_between(start.as_naive(), as_of.as_naive())
-        .await?;
-    let missing = open_dates
-        .into_iter()
-        .map(TradingDate::from_naive)
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let earliest = missing[0];
-    let latest = *missing.last().expect("non-empty");
-    let missing_set = missing.iter().copied().collect::<BTreeSet<_>>();
 
+    let need_fetch = last_curated.is_none_or(|date| date < as_of);
+    if need_fetch {
+        let start = match last_curated {
+            Some(date) => date.checked_add_days(1)?,
+            None => as_of,
+        };
+        if start <= as_of {
+            fetch_and_persist_etf11_bars(root, client, start, as_of).await?;
+        }
+    }
+
+    // Always publish to DB when `etf11_publications` does not yet have `as_of`
+    // (for example on cold cutover where curated Parquet is already up to date).
+    if last_db != Some(as_of) {
+        let publications = compute_etf11_publications_from_root(&root.as_read_only(), as_of)?;
+        let published = repo.publish_etf11_batch(&publications).await?;
+        summary.etf11_publications += published.len();
+    }
+    Ok(())
+}
+
+async fn fetch_and_persist_etf11_bars<T: HttpTransport>(
+    root: &WritableDataRoot,
+    client: &KisReadClient<T>,
+    earliest: TradingDate,
+    latest: TradingDate,
+) -> Result<(), CatchupError> {
     let mut raw_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut fetched: BTreeMap<InstrumentId, Vec<(ParsedBar, ContentHash)>> = BTreeMap::new();
     for symbol in KR_ETF_CORE_INSTRUMENTS {
@@ -540,7 +549,7 @@ async fn run_etf11_phase<T: HttpTransport>(
         for (index, reply) in daily_replies.into_iter().enumerate() {
             let raw_hash = ContentHash::from_bytes(&reply.body);
             for bar in parse_kis_daily_bars(&instrument, &reply.body)? {
-                if missing_set.contains(&bar.trading_date) {
+                if bar.trading_date >= earliest && bar.trading_date <= latest {
                     symbol_bars.push((bar, raw_hash.clone()));
                 }
             }
@@ -614,10 +623,6 @@ async fn run_etf11_phase<T: HttpTransport>(
             write_curated_rows_for_version(root, &instrument, next_version, &year_rows)?;
         }
     }
-
-    let publications = compute_etf11_publications_from_root(&root.as_read_only(), as_of)?;
-    let published = repo.publish_etf11_batch(&publications).await?;
-    summary.etf11_publications += published.len();
     Ok(())
 }
 
