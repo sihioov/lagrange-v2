@@ -2,21 +2,22 @@
 
 ## Authoritative design baseline
 
-Read both handoff documents before architecture or implementation work.
+Read the architecture specification and handoff documents before architecture or implementation work.
 
+- `docs/architecture/2026-12-23-rust-web-v2-architecture.md`
 - `docs/handoffs/2026-12-23-rust-web-v2-design-brief.md`
 - `docs/handoffs/2026-12-23-rust-web-v2-owner-decisions.md`
 
 ## Mandatory technical constraints
 
-- Keep the Rust workspace free of `polars`. Read and write Parquet files with `arrow` and `parquet` directly, and compute indicators, strategies, tax, and integer-share ledgers in pure Rust inside `lagrange-engine`.
-- Do not add `grep -Fq` shell static-check scripts that pin literal strings. Validate behavior with Rust unit, contract, and integration tests.
+- Keep the Rust workspace free of `polars`. Read and write Parquet files with `arrow` and `parquet` directly in `lagrange-store`, and compute indicators, strategies, tax, and integer-share ledgers in pure Rust inside `lagrange-core`.
+- Do not add `grep -Fq` shell static-check scripts that pin literal strings. Validate behavior with Rust unit, contract, and integration tests, plus Cargo dependency graph (`cargo tree`) isolation checks.
 - Keep `COMPOSE_PARALLEL_LIMIT=1` and `CARGO_BUILD_JOBS=2` for 14 GiB host Docker or release builds. Never run concurrent Rust image builds on the 14 GiB host.
 - Do not add `nt/` (Nautilus Python), internal Paper (`R5`), live market WebSocket (`R3`), Auth0, multi-user RBAC, or PostgreSQL multi-tenant RLS.
 
 ## KIS Open API safety boundary
 
-### Read-only market data (`kis-market-data`)
+### Read-only market data (`lagrange-collector::kis_read`)
 
 Allowlist only. Reject every other method, host, path, or TR ID.
 
@@ -37,7 +38,7 @@ Maintain the 1 req/s ceiling, per-symbol `SHT_CD` queries for ETF11 KSD endpoint
 
 - Hardcode the VTS host `openapivts.koreainvestment.com:29443`. Never add live-account order execution without new explicit Owner approval.
 - Isolate `kis-vts-executor` in its own crate, binary, container, DB role (`vts_executor`), and VTS-only credential store.
-- Enforce in CI that `lagrange-api`, `lagrange-collector`, and `kis-market-data` never depend on `kis-vts-executor`.
+- Enforce in CI that `lagrange-api` and `lagrange-collector` never depend on `kis-vts-executor`, that `lagrange-api` never depends on `reqwest` or `lagrange-collector`, and that `kis-vts-executor` never depends on `lagrange-store`, `arrow`, or `parquet`.
 
 ### Secret redaction and forbidden external sources
 
