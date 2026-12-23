@@ -1,0 +1,2533 @@
+//! Fail-closed KIS VTS rebalance worker.
+//!
+//! Every tick binds the account fingerprint, refreshes the balance snapshot,
+//! reconciles any active/unknown intent, and only then claims and executes a
+//! single approved intent. Sells always complete before buys start, ambiguous
+//! submissions lock the intent as `UNKNOWN_LOCKED`, and an incomplete sell
+//! phase halts every remaining buy leg.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::{DateTime, FixedOffset, Utc};
+use lagrange_core::domain::{InstrumentId, OrderSide, TradingDate, UtcTimestamp};
+use lagrange_core::execution::{
+    SignalTargetInput, SignalV2Input, VtsBalanceState, VtsBlockReason, VtsHoldingState,
+    VtsPriceMode, VtsSafetyLimits, plan_vts_rebalance,
+};
+use serde_json::{Value as JsonValue, json};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::kis_vts::{
+    BrokerOrderAck, BrokerOrderIdentity, BrokerOrderRecord, KisVtsClient, VtsBalanceSnapshot,
+    VtsClientError, VtsHttpTransport,
+};
+use crate::vts_db::{
+    LegExecutionUpdate, NewVtsAccountSnapshot, NewVtsOrderLeg, VtsControlRow, VtsDbError,
+    VtsOrderIntentRow, VtsOrderLegRow, VtsStore,
+};
+
+pub type KstClock = Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickOutcome {
+    Idle,
+    IdleKilled,
+    Active,
+    Halted,
+    NoTrade,
+    Completed,
+    UnknownLocked,
+    Reconciled,
+}
+
+impl TickOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::IdleKilled => "IDLE_KILLED",
+            Self::Active => "ACTIVE",
+            Self::Halted => "HALTED",
+            Self::NoTrade => "NO_TRADE",
+            Self::Completed => "COMPLETED",
+            Self::UnknownLocked => "UNKNOWN_LOCKED",
+            Self::Reconciled => "RECONCILED",
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum WorkerError {
+    #[error(transparent)]
+    Db(#[from] VtsDbError),
+    #[error(transparent)]
+    Client(#[from] VtsClientError),
+    #[error("account fingerprint mismatch")]
+    AccountFingerprintMismatch,
+    #[error("invalid stored VTS state")]
+    InvalidState,
+}
+
+impl WorkerError {
+    /// Static, non-sensitive status code safe for operational logs.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Db(_) => "DATABASE_ERROR",
+            Self::Client(_) => "BROKER_CLIENT_ERROR",
+            Self::AccountFingerprintMismatch => "ACCOUNT_FINGERPRINT_MISMATCH",
+            Self::InvalidState => "INVALID_STATE",
+        }
+    }
+}
+
+pub struct VtsWorker<T: VtsHttpTransport, S: VtsStore> {
+    client: KisVtsClient<T>,
+    store: S,
+    kill_file: PathBuf,
+    clock: KstClock,
+}
+
+impl<T: VtsHttpTransport, S: VtsStore> VtsWorker<T, S> {
+    pub fn new(client: KisVtsClient<T>, store: S, kill_file: PathBuf) -> Self {
+        Self::with_clock(client, store, kill_file, Arc::new(default_kst_clock))
+    }
+
+    pub fn with_clock(
+        client: KisVtsClient<T>,
+        store: S,
+        kill_file: PathBuf,
+        clock: KstClock,
+    ) -> Self {
+        Self {
+            client,
+            store,
+            kill_file,
+            clock,
+        }
+    }
+
+    fn clock(&self) -> DateTime<FixedOffset> {
+        (self.clock)()
+    }
+
+    pub fn is_killed(&self, control: &VtsControlRow) -> bool {
+        control.kill_switch || self.kill_file.exists()
+    }
+
+    fn kill_or_cancel_code(
+        &self,
+        control: &VtsControlRow,
+        intent: &VtsOrderIntentRow,
+    ) -> Option<&'static str> {
+        if self.is_killed(control) {
+            Some("KILL_SWITCH_ACTIVE")
+        } else if intent.cancel_requested {
+            Some("CANCEL_REQUESTED")
+        } else {
+            None
+        }
+    }
+
+    pub async fn verify_account_binding(&self) -> Result<(), WorkerError> {
+        let control = self.store.get_control().await?;
+        let expected = self.client.account_fingerprint().as_str();
+        match control.account_fingerprint.as_deref() {
+            None => {
+                let bound = self
+                    .store
+                    .bind_account_fingerprint_if_absent(expected)
+                    .await?;
+                if !bound {
+                    let control = self.store.get_control().await?;
+                    if control.account_fingerprint.as_deref() != Some(expected) {
+                        return Err(WorkerError::AccountFingerprintMismatch);
+                    }
+                }
+                Ok(())
+            }
+            Some(existing) if existing == expected => Ok(()),
+            Some(_) => Err(WorkerError::AccountFingerprintMismatch),
+        }
+    }
+
+    pub async fn run_tick(&self) -> Result<TickOutcome, WorkerError> {
+        self.verify_account_binding().await?;
+
+        let active_outcome = match self.store.find_active_intent().await? {
+            Some(intent) if intent.status == "UNKNOWN_LOCKED" => {
+                Some(self.reconcile_unknown_intent(intent).await?)
+            }
+            Some(intent) => Some(self.reconcile_active_intent(intent).await?),
+            None => None,
+        };
+
+        let balance = match self.refresh_balance_snapshot().await? {
+            Some(balance) => balance,
+            None => return Ok(active_outcome.unwrap_or(TickOutcome::Idle)),
+        };
+
+        if let Some(outcome) = active_outcome {
+            return Ok(outcome);
+        }
+
+        let control = self.store.get_control().await?;
+        if self.is_killed(&control) {
+            return Ok(TickOutcome::IdleKilled);
+        }
+
+        let today_kst = self.clock().date_naive();
+        let Some(intent) = self.store.claim_next_approved_intent(today_kst).await? else {
+            return Ok(TickOutcome::Idle);
+        };
+
+        self.execute_intent(intent, control, balance).await
+    }
+
+    async fn execute_intent(
+        &self,
+        intent: VtsOrderIntentRow,
+        control: VtsControlRow,
+        balance: VtsBalanceSnapshot,
+    ) -> Result<TickOutcome, WorkerError> {
+        let signal = match parse_intent_signal(&intent) {
+            Some(signal) => signal,
+            None => {
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some("INVALID_SIGNAL"))
+                    .await?;
+                return Ok(TickOutcome::Halted);
+            }
+        };
+
+        let limits = match safety_limits_from_control(&control) {
+            Some(limits) => limits,
+            None => {
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some("INVALID_SIGNAL"))
+                    .await?;
+                return Ok(TickOutcome::Halted);
+            }
+        };
+
+        let (price_mode, limit_buffer_bps) = match intent_price_config(&intent) {
+            Ok(config) => config,
+            Err(reason) => {
+                let code = reason.as_str().to_ascii_uppercase();
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some(&code))
+                    .await?;
+                return Ok(TickOutcome::Halted);
+            }
+        };
+
+        let balance_state = match balance_to_state(&balance) {
+            Ok(state) => state,
+            Err(code) => {
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some(code))
+                    .await?;
+                return Ok(TickOutcome::Halted);
+            }
+        };
+
+        let existing_daily_orders = self
+            .store
+            .count_daily_submitted_legs(intent.execution_date)
+            .await?;
+        let plan = match plan_vts_rebalance(
+            &signal,
+            &balance_state,
+            &limits,
+            price_mode,
+            limit_buffer_bps,
+            existing_daily_orders,
+        ) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                let code = reason.as_str().to_ascii_uppercase();
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some(&code))
+                    .await?;
+                return Ok(TickOutcome::Halted);
+            }
+        };
+
+        if plan.is_no_trade() {
+            self.store
+                .complete_intent(intent.intent_id, "NO_TRADE", None)
+                .await?;
+            return Ok(TickOutcome::NoTrade);
+        }
+
+        let mut legs = Vec::with_capacity(plan.legs().len());
+        for (index, leg) in plan.legs().iter().enumerate() {
+            let sequence_no = i32::try_from(index).map_err(|_| WorkerError::InvalidState)?;
+            let planned_qty =
+                i64::try_from(leg.planned_quantity).map_err(|_| WorkerError::InvalidState)?;
+            let inserted = self
+                .store
+                .insert_leg(&NewVtsOrderLeg {
+                    leg_id: Uuid::new_v4(),
+                    intent_id: intent.intent_id,
+                    sequence_no,
+                    side: leg.side,
+                    symbol: leg.symbol.clone(),
+                    planned_qty,
+                    limit_price_krw: leg.limit_price_krw,
+                })
+                .await?;
+            legs.push(inserted);
+        }
+
+        if let Some(outcome) = self.run_sell_phase(&intent, &mut legs).await? {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = self.run_buy_phase(&intent, &mut legs).await? {
+            return Ok(outcome);
+        }
+
+        if !legs.is_empty() && legs.iter().all(|leg| leg.state == "FILLED") {
+            let _ = self.refresh_balance_snapshot().await?;
+            self.store
+                .complete_intent(intent.intent_id, "COMPLETED", None)
+                .await?;
+            return Ok(TickOutcome::Completed);
+        }
+
+        self.store
+            .complete_intent(intent.intent_id, "HALTED", Some("REBALANCE_INCOMPLETE"))
+            .await?;
+        Ok(TickOutcome::Halted)
+    }
+
+    async fn run_sell_phase(
+        &self,
+        intent: &VtsOrderIntentRow,
+        legs: &mut [VtsOrderLegRow],
+    ) -> Result<Option<TickOutcome>, WorkerError> {
+        let sell_indices = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, leg)| leg.side == "SELL" && leg.state == "PENDING")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if sell_indices.is_empty() {
+            return Ok(None);
+        }
+        self.store
+            .set_intent_status(intent.intent_id, "SELLING", None)
+            .await?;
+
+        for index in sell_indices {
+            let control = self.store.get_control().await?;
+            let current = self.store.get_intent(intent.intent_id).await?;
+            if let Some(code) = self.kill_or_cancel_code(&control, &current) {
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some(code))
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
+
+            let planned_qty =
+                u64::try_from(legs[index].planned_qty).map_err(|_| WorkerError::InvalidState)?;
+            let symbol = legs[index].symbol.clone();
+            let limit_price_krw = legs[index].limit_price_krw;
+
+            self.reserve_leg(legs, index).await?;
+            if self.kill_file.exists() {
+                self.skip_leg(legs, index).await?;
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some("KILL_SWITCH_ACTIVE"))
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
+            match self
+                .client
+                .submit_order(
+                    OrderSide::Sell,
+                    &symbol,
+                    planned_qty,
+                    limit_price_krw,
+                    intent.execution_date,
+                )
+                .await
+            {
+                Err(VtsClientError::AmbiguousSubmission) => {
+                    self.lock_unknown_leg(legs, index, "SUBMISSION_AMBIGUOUS")
+                        .await?;
+                    self.store
+                        .set_intent_status(
+                            intent.intent_id,
+                            "UNKNOWN_LOCKED",
+                            Some("SUBMISSION_AMBIGUOUS"),
+                        )
+                        .await?;
+                    return Ok(Some(TickOutcome::UnknownLocked));
+                }
+                Err(error) => {
+                    let code = client_error_code(&error);
+                    self.reject_leg(legs, index, code).await?;
+                    self.skip_pending_legs(legs).await?;
+                    self.store
+                        .complete_intent(intent.intent_id, "HALTED", Some(code))
+                        .await?;
+                    return Ok(Some(TickOutcome::Halted));
+                }
+                Ok(ack) => {
+                    self.record_ack(legs, index, &ack).await?;
+                    self.reconcile_leg_by_ack(legs, index, &ack).await?;
+                    let leg = &legs[index];
+                    if is_live_leg_state(&leg.state) {
+                        return Ok(Some(TickOutcome::Active));
+                    }
+                    if leg.state != "FILLED"
+                        || leg.remaining_qty > 0
+                        || leg.filled_qty < leg.planned_qty
+                    {
+                        self.skip_pending_legs(legs).await?;
+                        self.store
+                            .complete_intent(
+                                intent.intent_id,
+                                "HALTED",
+                                Some("SELL_PHASE_INCOMPLETE"),
+                            )
+                            .await?;
+                        return Ok(Some(TickOutcome::Halted));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn run_buy_phase(
+        &self,
+        intent: &VtsOrderIntentRow,
+        legs: &mut [VtsOrderLegRow],
+    ) -> Result<Option<TickOutcome>, WorkerError> {
+        let buy_indices = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, leg)| leg.side == "BUY" && leg.state == "PENDING")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if buy_indices.is_empty() {
+            return Ok(None);
+        }
+        self.store
+            .set_intent_status(intent.intent_id, "BUYING", None)
+            .await?;
+
+        for index in buy_indices {
+            let control = self.store.get_control().await?;
+            let current = self.store.get_intent(intent.intent_id).await?;
+            if let Some(code) = self.kill_or_cancel_code(&control, &current) {
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some(code))
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
+
+            let planned_qty =
+                u64::try_from(legs[index].planned_qty).map_err(|_| WorkerError::InvalidState)?;
+            let symbol = legs[index].symbol.clone();
+            let limit_price_krw = legs[index].limit_price_krw;
+
+            let buyable = match self
+                .client
+                .inquire_buyable_quantity(&symbol, limit_price_krw)
+                .await
+            {
+                Ok(quantity) => quantity,
+                Err(error) => {
+                    let code = client_error_code(&error);
+                    self.reject_leg(legs, index, code).await?;
+                    self.skip_pending_legs(legs).await?;
+                    self.store
+                        .complete_intent(intent.intent_id, "HALTED", Some(code))
+                        .await?;
+                    return Ok(Some(TickOutcome::Halted));
+                }
+            };
+            if buyable < planned_qty {
+                self.reject_leg(legs, index, "BUYABLE_QUANTITY_INSUFFICIENT")
+                    .await?;
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(
+                        intent.intent_id,
+                        "HALTED",
+                        Some("BUYABLE_QUANTITY_INSUFFICIENT"),
+                    )
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
+
+            let control = self.store.get_control().await?;
+            let current = self.store.get_intent(intent.intent_id).await?;
+            if let Some(code) = self.kill_or_cancel_code(&control, &current) {
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some(code))
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
+
+            self.reserve_leg(legs, index).await?;
+            if self.kill_file.exists() {
+                self.skip_leg(legs, index).await?;
+                self.skip_pending_legs(legs).await?;
+                self.store
+                    .complete_intent(intent.intent_id, "HALTED", Some("KILL_SWITCH_ACTIVE"))
+                    .await?;
+                return Ok(Some(TickOutcome::Halted));
+            }
+            match self
+                .client
+                .submit_order(
+                    OrderSide::Buy,
+                    &symbol,
+                    planned_qty,
+                    limit_price_krw,
+                    intent.execution_date,
+                )
+                .await
+            {
+                Err(VtsClientError::AmbiguousSubmission) => {
+                    self.lock_unknown_leg(legs, index, "SUBMISSION_AMBIGUOUS")
+                        .await?;
+                    self.store
+                        .set_intent_status(
+                            intent.intent_id,
+                            "UNKNOWN_LOCKED",
+                            Some("SUBMISSION_AMBIGUOUS"),
+                        )
+                        .await?;
+                    return Ok(Some(TickOutcome::UnknownLocked));
+                }
+                Err(error) => {
+                    let code = client_error_code(&error);
+                    self.reject_leg(legs, index, code).await?;
+                    self.skip_pending_legs(legs).await?;
+                    self.store
+                        .complete_intent(intent.intent_id, "HALTED", Some(code))
+                        .await?;
+                    return Ok(Some(TickOutcome::Halted));
+                }
+                Ok(ack) => {
+                    self.record_ack(legs, index, &ack).await?;
+                    self.reconcile_leg_by_ack(legs, index, &ack).await?;
+                    let leg = &legs[index];
+                    if is_live_leg_state(&leg.state) {
+                        return Ok(Some(TickOutcome::Active));
+                    }
+                    if leg.state != "FILLED" || leg.filled_qty < leg.planned_qty {
+                        self.skip_pending_legs(legs).await?;
+                        self.store
+                            .complete_intent(
+                                intent.intent_id,
+                                "HALTED",
+                                Some("BUY_PHASE_INCOMPLETE"),
+                            )
+                            .await?;
+                        return Ok(Some(TickOutcome::Halted));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn reconcile_unknown_intent(
+        &self,
+        intent: VtsOrderIntentRow,
+    ) -> Result<TickOutcome, WorkerError> {
+        let mut legs = self.store.list_legs_for_intent(intent.intent_id).await?;
+        let records = self
+            .client
+            .inquire_daily_orders(intent.execution_date, intent.execution_date, None, None)
+            .await?;
+        let mut known: BTreeSet<BrokerOrderIdentity> = self
+            .store
+            .list_known_broker_order_identities(intent.execution_date)
+            .await?
+            .into_iter()
+            .collect();
+        let unknown_indices = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, leg)| leg.state == "UNKNOWN")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+
+        for index in unknown_indices {
+            let leg = legs[index].clone();
+            let side = parse_leg_side(&leg.side)?;
+            let planned_qty =
+                u64::try_from(leg.planned_qty).map_err(|_| WorkerError::InvalidState)?;
+            let matches = records
+                .iter()
+                .filter(|record| {
+                    record.symbol == leg.symbol
+                        && record.side == side
+                        && record.order_quantity == planned_qty
+                        && record.order_price_krw == leg.limit_price_krw
+                        && !known.contains(&record.identity())
+                })
+                .collect::<Vec<_>>();
+            if matches.len() == 1 {
+                let record = matches[0];
+                let update = leg_update_from_record(&leg, record, "reconciled", None)?;
+                let identity = record.identity();
+                self.persist_leg_update(&mut legs, index, update).await?;
+                known.insert(identity);
+            } else {
+                let mut update = LegExecutionUpdate::from_leg(&leg);
+                update.reconciliation_state = "unresolved".to_owned();
+                if update.error_code.is_none() {
+                    update.error_code = Some("SUBMISSION_AMBIGUOUS".to_owned());
+                }
+                self.persist_leg_update(&mut legs, index, update).await?;
+            }
+        }
+
+        if legs.iter().all(|leg| leg.state != "UNKNOWN") {
+            self.skip_pending_legs(&mut legs).await?;
+            self.store
+                .complete_intent(intent.intent_id, "HALTED", Some("RECONCILED_MANUAL_REVIEW"))
+                .await?;
+            Ok(TickOutcome::Reconciled)
+        } else {
+            let error_code = intent
+                .error_code
+                .as_deref()
+                .or(Some("SUBMISSION_AMBIGUOUS"));
+            self.store
+                .set_intent_status(intent.intent_id, "UNKNOWN_LOCKED", error_code)
+                .await?;
+            Ok(TickOutcome::UnknownLocked)
+        }
+    }
+
+    async fn reconcile_active_intent(
+        &self,
+        intent: VtsOrderIntentRow,
+    ) -> Result<TickOutcome, WorkerError> {
+        let mut legs = self.store.list_legs_for_intent(intent.intent_id).await?;
+
+        if legs.is_empty() {
+            self.store
+                .complete_intent(intent.intent_id, "HALTED", Some("CLAIM_INTERRUPTED"))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
+
+        if legs.iter().any(|leg| leg.state == "UNKNOWN") {
+            self.store
+                .set_intent_status(
+                    intent.intent_id,
+                    "UNKNOWN_LOCKED",
+                    Some("SUBMISSION_AMBIGUOUS"),
+                )
+                .await?;
+            let locked = self.store.get_intent(intent.intent_id).await?;
+            return self.reconcile_unknown_intent(locked).await;
+        }
+
+        if let Some(index) = legs
+            .iter()
+            .position(|leg| leg.state == "RESERVED" && leg.broker_order_no.is_none())
+        {
+            self.lock_unknown_leg(&mut legs, index, "SUBMISSION_AMBIGUOUS")
+                .await?;
+            self.store
+                .set_intent_status(
+                    intent.intent_id,
+                    "UNKNOWN_LOCKED",
+                    Some("SUBMISSION_AMBIGUOUS"),
+                )
+                .await?;
+            return Ok(TickOutcome::UnknownLocked);
+        }
+
+        let live_indices = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, leg)| is_live_leg_state(&leg.state))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if !live_indices.is_empty() {
+            let records = self
+                .client
+                .inquire_daily_orders(intent.execution_date, intent.execution_date, None, None)
+                .await?;
+            for index in live_indices {
+                let leg = legs[index].clone();
+                let Some(identity) = leg.broker_identity() else {
+                    continue;
+                };
+                if let Some(record) = records.iter().find(|record| record.identity() == identity) {
+                    let update = leg_update_from_record(
+                        &leg,
+                        record,
+                        &leg.reconciliation_state,
+                        leg.error_code.clone(),
+                    )?;
+                    self.persist_leg_update(&mut legs, index, update).await?;
+                }
+            }
+        }
+
+        if legs.iter().any(|leg| is_live_leg_state(&leg.state)) {
+            let control = self.store.get_control().await?;
+            let current = self.store.get_intent(intent.intent_id).await?;
+            if self.kill_or_cancel_code(&control, &current).is_some() {
+                self.skip_pending_legs(&mut legs).await?;
+            }
+            return Ok(TickOutcome::Active);
+        }
+
+        let control = self.store.get_control().await?;
+        let current = self.store.get_intent(intent.intent_id).await?;
+        if let Some(code) = self.kill_or_cancel_code(&control, &current) {
+            self.skip_pending_legs(&mut legs).await?;
+            self.store
+                .complete_intent(intent.intent_id, "HALTED", Some(code))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
+
+        if legs.iter().any(|leg| {
+            leg.side == "SELL"
+                && matches!(
+                    leg.state.as_str(),
+                    "CANCELLED" | "REJECTED" | "SKIPPED_SELL_HALT"
+                )
+        }) {
+            self.skip_pending_legs(&mut legs).await?;
+            self.store
+                .complete_intent(intent.intent_id, "HALTED", Some("SELL_PHASE_INCOMPLETE"))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
+
+        if legs
+            .iter()
+            .any(|leg| leg.side == "SELL" && leg.state == "PENDING")
+        {
+            let outcome = self.run_sell_phase(&intent, &mut legs).await?;
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
+        }
+
+        if legs.iter().any(|leg| {
+            leg.side == "BUY"
+                && matches!(
+                    leg.state.as_str(),
+                    "CANCELLED" | "REJECTED" | "SKIPPED_SELL_HALT"
+                )
+        }) {
+            self.skip_pending_legs(&mut legs).await?;
+            self.store
+                .complete_intent(intent.intent_id, "HALTED", Some("BUY_PHASE_INCOMPLETE"))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
+
+        if legs
+            .iter()
+            .any(|leg| leg.side == "BUY" && leg.state == "PENDING")
+        {
+            let outcome = self.run_buy_phase(&intent, &mut legs).await?;
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
+        }
+
+        if legs.iter().all(|leg| leg.state == "FILLED") {
+            let _ = self.refresh_balance_snapshot().await?;
+            self.store
+                .complete_intent(intent.intent_id, "COMPLETED", None)
+                .await?;
+            return Ok(TickOutcome::Completed);
+        }
+
+        self.store
+            .complete_intent(intent.intent_id, "HALTED", Some("REBALANCE_INCOMPLETE"))
+            .await?;
+        Ok(TickOutcome::Halted)
+    }
+
+    async fn refresh_balance_snapshot(&self) -> Result<Option<VtsBalanceSnapshot>, WorkerError> {
+        let observed_at = self.clock().with_timezone(&Utc);
+        match self.client.inquire_balance().await {
+            Ok(snapshot) => {
+                if snapshot.nass_amt < 0 {
+                    self.store
+                        .insert_account_snapshot(&NewVtsAccountSnapshot {
+                            snapshot_id: Uuid::new_v4(),
+                            observed_at,
+                            read_state: "unavailable".to_owned(),
+                            net_asset_krw: 0,
+                            deposit_krw: 0,
+                            holdings_json: json!([]),
+                            error_code: Some("NEGATIVE_NET_ASSET".to_owned()),
+                        })
+                        .await?;
+                    return Ok(None);
+                }
+                let holdings_json = JsonValue::Array(
+                    snapshot
+                        .holdings
+                        .iter()
+                        .map(|holding| {
+                            json!({
+                                "symbol": holding.symbol.as_str(),
+                                "name": holding.name.as_str(),
+                                "quantity": holding.quantity,
+                                "orderable_quantity": holding.orderable_quantity,
+                                "reference_price_krw": holding.reference_price_krw,
+                            })
+                        })
+                        .collect(),
+                );
+                self.store
+                    .insert_account_snapshot(&NewVtsAccountSnapshot {
+                        snapshot_id: Uuid::new_v4(),
+                        observed_at,
+                        read_state: "current".to_owned(),
+                        net_asset_krw: snapshot.nass_amt,
+                        deposit_krw: snapshot.deposit_krw,
+                        holdings_json,
+                        error_code: None,
+                    })
+                    .await?;
+                Ok(Some(snapshot))
+            }
+            Err(error) => {
+                self.store
+                    .insert_account_snapshot(&NewVtsAccountSnapshot {
+                        snapshot_id: Uuid::new_v4(),
+                        observed_at,
+                        read_state: "unavailable".to_owned(),
+                        net_asset_krw: 0,
+                        deposit_krw: 0,
+                        holdings_json: json!([]),
+                        error_code: Some(balance_error_code(&error).to_owned()),
+                    })
+                    .await?;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn reserve_leg(
+        &self,
+        legs: &mut [VtsOrderLegRow],
+        index: usize,
+    ) -> Result<(), WorkerError> {
+        let mut update = LegExecutionUpdate::from_leg(&legs[index]);
+        update.state = "RESERVED".to_owned();
+        self.persist_leg_update(legs, index, update).await
+    }
+
+    async fn reject_leg(
+        &self,
+        legs: &mut [VtsOrderLegRow],
+        index: usize,
+        code: &'static str,
+    ) -> Result<(), WorkerError> {
+        let mut update = LegExecutionUpdate::from_leg(&legs[index]);
+        update.state = "REJECTED".to_owned();
+        update.error_code = Some(code.to_owned());
+        self.persist_leg_update(legs, index, update).await
+    }
+
+    async fn lock_unknown_leg(
+        &self,
+        legs: &mut [VtsOrderLegRow],
+        index: usize,
+        code: &'static str,
+    ) -> Result<(), WorkerError> {
+        let mut update = LegExecutionUpdate::from_leg(&legs[index]);
+        update.state = "UNKNOWN".to_owned();
+        update.reconciliation_state = "unresolved".to_owned();
+        update.error_code = Some(code.to_owned());
+        self.persist_leg_update(legs, index, update).await
+    }
+
+    async fn record_ack(
+        &self,
+        legs: &mut [VtsOrderLegRow],
+        index: usize,
+        ack: &BrokerOrderAck,
+    ) -> Result<(), WorkerError> {
+        let mut update = LegExecutionUpdate::from_leg(&legs[index]);
+        update.state = "SUBMITTED".to_owned();
+        update.reconciliation_state = "not_required".to_owned();
+        update.broker_order_date = Some(ack.order_date);
+        update.broker_branch_no = Some(ack.branch_no.clone());
+        update.broker_order_no = Some(ack.order_no.clone());
+        update.broker_order_time = Some(ack.order_time.clone());
+        update.error_code = None;
+        self.persist_leg_update(legs, index, update).await
+    }
+
+    async fn reconcile_leg_by_ack(
+        &self,
+        legs: &mut [VtsOrderLegRow],
+        index: usize,
+        ack: &BrokerOrderAck,
+    ) -> Result<(), WorkerError> {
+        let identity = ack.identity();
+        let records = self
+            .client
+            .inquire_daily_orders(
+                ack.order_date,
+                ack.order_date,
+                Some(&ack.branch_no),
+                Some(&ack.order_no),
+            )
+            .await?;
+        let leg = legs[index].clone();
+        if let Some(record) = records.iter().find(|record| record.identity() == identity) {
+            let update = leg_update_from_record(
+                &leg,
+                record,
+                &leg.reconciliation_state,
+                leg.error_code.clone(),
+            )?;
+            self.persist_leg_update(legs, index, update).await?;
+        }
+        Ok(())
+    }
+
+    async fn skip_leg(&self, legs: &mut [VtsOrderLegRow], index: usize) -> Result<(), WorkerError> {
+        let mut update = LegExecutionUpdate::from_leg(&legs[index]);
+        update.state = "SKIPPED_SELL_HALT".to_owned();
+        self.persist_leg_update(legs, index, update).await
+    }
+
+    async fn skip_pending_legs(&self, legs: &mut [VtsOrderLegRow]) -> Result<(), WorkerError> {
+        let pending_indices = legs
+            .iter()
+            .enumerate()
+            .filter(|(_, leg)| leg.state == "PENDING")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        for index in pending_indices {
+            self.skip_leg(legs, index).await?;
+        }
+        Ok(())
+    }
+
+    async fn persist_leg_update(
+        &self,
+        legs: &mut [VtsOrderLegRow],
+        index: usize,
+        update: LegExecutionUpdate,
+    ) -> Result<(), WorkerError> {
+        let leg_id = legs[index].leg_id;
+        self.store.update_leg_execution(leg_id, &update).await?;
+        apply_leg_update(&mut legs[index], &update);
+        legs[index].updated_at = self.clock().with_timezone(&Utc);
+        Ok(())
+    }
+}
+
+fn default_kst_clock() -> DateTime<FixedOffset> {
+    let kst = FixedOffset::east_opt(9 * 3600).expect("valid KST offset");
+    Utc::now().with_timezone(&kst)
+}
+
+fn is_live_leg_state(state: &str) -> bool {
+    matches!(state, "SUBMITTED" | "OPEN" | "PARTIALLY_FILLED")
+}
+
+fn apply_leg_update(leg: &mut VtsOrderLegRow, update: &LegExecutionUpdate) {
+    leg.filled_qty = update.filled_qty;
+    leg.avg_fill_price_krw = update.avg_fill_price_krw.clone();
+    leg.cancelled_qty = update.cancelled_qty;
+    leg.remaining_qty = update.remaining_qty;
+    leg.rejected_qty = update.rejected_qty;
+    leg.state = update.state.clone();
+    leg.reconciliation_state = update.reconciliation_state.clone();
+    leg.broker_order_date = update.broker_order_date;
+    leg.broker_branch_no = update.broker_branch_no.clone();
+    leg.broker_order_no = update.broker_order_no.clone();
+    leg.broker_order_time = update.broker_order_time.clone();
+    leg.error_code = update.error_code.clone();
+}
+
+fn parse_leg_side(side: &str) -> Result<OrderSide, WorkerError> {
+    match side {
+        "SELL" => Ok(OrderSide::Sell),
+        "BUY" => Ok(OrderSide::Buy),
+        _ => Err(WorkerError::InvalidState),
+    }
+}
+
+fn leg_state_from_broker(
+    planned_qty: i64,
+    filled_qty: i64,
+    cancelled_qty: i64,
+    rejected_qty: i64,
+    remaining_qty: i64,
+) -> &'static str {
+    if planned_qty > 0 && filled_qty >= planned_qty && remaining_qty == 0 {
+        "FILLED"
+    } else if remaining_qty == 0 && cancelled_qty > 0 {
+        "CANCELLED"
+    } else if remaining_qty == 0 && rejected_qty > 0 {
+        "REJECTED"
+    } else if filled_qty > 0 {
+        "PARTIALLY_FILLED"
+    } else if cancelled_qty > 0 {
+        "CANCELLED"
+    } else if rejected_qty > 0 {
+        "REJECTED"
+    } else {
+        "OPEN"
+    }
+}
+
+fn leg_update_from_record(
+    leg: &VtsOrderLegRow,
+    record: &BrokerOrderRecord,
+    reconciliation_state: &str,
+    error_code: Option<String>,
+) -> Result<LegExecutionUpdate, WorkerError> {
+    let filled_qty =
+        i64::try_from(record.filled_quantity).map_err(|_| WorkerError::InvalidState)?;
+    let cancelled_qty =
+        i64::try_from(record.cancelled_quantity).map_err(|_| WorkerError::InvalidState)?;
+    let rejected_qty =
+        i64::try_from(record.rejected_quantity).map_err(|_| WorkerError::InvalidState)?;
+    let remaining_qty =
+        i64::try_from(record.remaining_quantity).map_err(|_| WorkerError::InvalidState)?;
+    Ok(LegExecutionUpdate {
+        filled_qty,
+        avg_fill_price_krw: record.avg_fill_price_krw.clone(),
+        cancelled_qty,
+        remaining_qty,
+        rejected_qty,
+        state: leg_state_from_broker(
+            leg.planned_qty,
+            filled_qty,
+            cancelled_qty,
+            rejected_qty,
+            remaining_qty,
+        )
+        .to_owned(),
+        reconciliation_state: reconciliation_state.to_owned(),
+        broker_order_date: Some(record.order_date),
+        broker_branch_no: Some(record.branch_no.clone()),
+        broker_order_no: Some(record.order_no.clone()),
+        broker_order_time: Some(record.order_time.clone()),
+        error_code,
+    })
+}
+
+fn client_error_code(error: &VtsClientError) -> &'static str {
+    match error {
+        VtsClientError::InvalidCredentials => "INVALID_CREDENTIALS",
+        VtsClientError::InvalidSymbol => "INVALID_SYMBOL",
+        VtsClientError::InvalidLimitPrice => "INVALID_PRICE",
+        VtsClientError::InvalidQuantity => "INVALID_QUANTITY",
+        VtsClientError::InvalidArgument(_) => "INVALID_ARGUMENT",
+        VtsClientError::Transport(_) => "BROKER_TRANSPORT_ERROR",
+        VtsClientError::HttpStatus(_) => "BROKER_HTTP_ERROR",
+        VtsClientError::TokenRejected | VtsClientError::TokenMalformed => "BROKER_TOKEN_ERROR",
+        VtsClientError::BrokerRejected => "BROKER_REJECTED",
+        VtsClientError::MalformedResponse | VtsClientError::MissingField(_) => {
+            "BROKER_MALFORMED_RESPONSE"
+        }
+        VtsClientError::UnexpectedContinuation | VtsClientError::PageLimitExceeded => {
+            "BROKER_PAGINATION_ERROR"
+        }
+        VtsClientError::AmbiguousSubmission => "SUBMISSION_AMBIGUOUS",
+    }
+}
+
+fn balance_error_code(error: &VtsClientError) -> &'static str {
+    match error {
+        VtsClientError::Transport(_) => "BALANCE_TRANSPORT_ERROR",
+        VtsClientError::HttpStatus(_) => "BALANCE_HTTP_ERROR",
+        VtsClientError::TokenRejected | VtsClientError::TokenMalformed => "BALANCE_TOKEN_ERROR",
+        VtsClientError::MalformedResponse | VtsClientError::MissingField(_) => {
+            "BALANCE_MALFORMED_RESPONSE"
+        }
+        VtsClientError::UnexpectedContinuation | VtsClientError::PageLimitExceeded => {
+            "BALANCE_PAGINATION_ERROR"
+        }
+        VtsClientError::BrokerRejected => "BALANCE_REJECTED",
+        VtsClientError::InvalidCredentials
+        | VtsClientError::InvalidSymbol
+        | VtsClientError::InvalidLimitPrice
+        | VtsClientError::InvalidQuantity
+        | VtsClientError::InvalidArgument(_)
+        | VtsClientError::AmbiguousSubmission => "BALANCE_READ_FAILED",
+    }
+}
+
+fn safety_limits_from_control(control: &VtsControlRow) -> Option<VtsSafetyLimits> {
+    Some(VtsSafetyLimits {
+        kill_switch: control.kill_switch,
+        min_dispersed_nav_krw: control.min_dispersed_nav_krw,
+        max_concentrated_positions: usize::try_from(control.max_concentrated_positions).ok()?,
+        max_account_nav_krw: control.max_account_nav_krw,
+        max_single_order_krw: control.max_single_order_krw,
+        max_daily_turnover_bps: control
+            .max_daily_turnover_bps
+            .map(u32::try_from)
+            .transpose()
+            .ok()?,
+        max_daily_orders: control
+            .max_daily_orders
+            .map(usize::try_from)
+            .transpose()
+            .ok()?,
+        max_reference_gap_bps: control
+            .max_reference_gap_bps
+            .map(u32::try_from)
+            .transpose()
+            .ok()?,
+    })
+}
+
+fn intent_price_config(intent: &VtsOrderIntentRow) -> Result<(VtsPriceMode, u16), VtsBlockReason> {
+    let mode = match intent.price_mode.as_str() {
+        "prior_close" => VtsPriceMode::PriorClose,
+        "buffer_limit" => VtsPriceMode::BufferLimit,
+        _ => return Err(VtsBlockReason::InvalidSignal),
+    };
+    let buffer =
+        u16::try_from(intent.limit_buffer_bps).map_err(|_| VtsBlockReason::InvalidPrice)?;
+    if buffer > 500 {
+        return Err(VtsBlockReason::InvalidPrice);
+    }
+    Ok((mode, buffer))
+}
+
+fn balance_to_state(snapshot: &VtsBalanceSnapshot) -> Result<VtsBalanceState, &'static str> {
+    let mut holdings = Vec::with_capacity(snapshot.holdings.len());
+    for holding in &snapshot.holdings {
+        let instrument_id =
+            InstrumentId::from_krx_symbol(&holding.symbol).map_err(|_| "UNKNOWN_HOLDING_SYMBOL")?;
+        holdings.push(VtsHoldingState {
+            instrument_id,
+            quantity: holding.quantity,
+            orderable_quantity: holding.orderable_quantity,
+            reference_price_krw: holding.reference_price_krw,
+        });
+    }
+    Ok(VtsBalanceState {
+        nass_amt: snapshot.nass_amt,
+        holdings,
+    })
+}
+
+fn parse_intent_signal(intent: &VtsOrderIntentRow) -> Option<SignalV2Input> {
+    let targets = parse_targets(&intent.targets_json)?;
+    if targets.is_empty() {
+        return None;
+    }
+    let weight_sum: u64 = targets
+        .iter()
+        .map(|target| u64::from(target.weight_ppm))
+        .sum();
+    if weight_sum > 1_000_000 {
+        return None;
+    }
+    let cash_ppm = u32::try_from(1_000_000 - weight_sum).ok()?;
+    Some(SignalV2Input {
+        strategy_config_id: "etf11".to_owned(),
+        published_run_id: intent.publication_id.to_string(),
+        strategy_id: intent.strategy_id.clone(),
+        strategy_version: "v2".to_owned(),
+        target_snapshot_sha256: intent.target_snapshot_sha256.clone(),
+        recommendation_as_of: TradingDate::from_naive(intent.as_of),
+        execution_date: TradingDate::from_naive(intent.execution_date),
+        observed_at: UtcTimestamp::from_datetime(intent.approved_at),
+        cash_ppm,
+        targets,
+    })
+}
+
+fn parse_targets(value: &JsonValue) -> Option<Vec<SignalTargetInput>> {
+    let mut targets = Vec::new();
+    match value {
+        JsonValue::Array(items) => {
+            for item in items {
+                targets.push(parse_target_item(item)?);
+            }
+        }
+        JsonValue::Object(object) => {
+            if let Some(JsonValue::Array(items)) =
+                object.get("targets").or_else(|| object.get("items"))
+            {
+                for item in items {
+                    targets.push(parse_target_item(item)?);
+                }
+            } else {
+                for (symbol, item) in object {
+                    let instrument_id = InstrumentId::parse_flexible_krx(symbol).ok()?;
+                    let fields = item.as_object()?;
+                    let weight = fields
+                        .get("target_weight_ppm")
+                        .or_else(|| fields.get("weight_ppm"))
+                        .or_else(|| fields.get("weight"))
+                        .and_then(value_as_u32)?;
+                    let close_krw = fields
+                        .get("close_krw")
+                        .or_else(|| fields.get("close"))
+                        .and_then(value_as_i64)?;
+                    targets.push(SignalTargetInput {
+                        instrument_id,
+                        weight_ppm: weight,
+                        close_krw,
+                    });
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(targets)
+}
+
+fn parse_target_item(item: &JsonValue) -> Option<SignalTargetInput> {
+    let object = item.as_object()?;
+    let symbol = object
+        .get("instrument_id")
+        .or_else(|| object.get("symbol"))
+        .and_then(JsonValue::as_str)?;
+    let instrument_id = InstrumentId::parse_flexible_krx(symbol).ok()?;
+    let weight_ppm = object
+        .get("target_weight_ppm")
+        .or_else(|| object.get("weight_ppm"))
+        .or_else(|| object.get("weight"))
+        .and_then(value_as_u32)?;
+    let close_krw = object
+        .get("close_krw")
+        .or_else(|| object.get("close"))
+        .and_then(value_as_i64)?;
+    Some(SignalTargetInput {
+        instrument_id,
+        weight_ppm,
+        close_krw,
+    })
+}
+
+fn value_as_u32(value: &JsonValue) -> Option<u32> {
+    match value {
+        JsonValue::Number(number) => {
+            let raw = number.as_u64()?;
+            u32::try_from(raw).ok()
+        }
+        JsonValue::String(text) => text.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn value_as_i64(value: &JsonValue) -> Option<i64> {
+    match value {
+        JsonValue::Number(number) => number.as_i64(),
+        JsonValue::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use chrono::{NaiveDate, TimeZone};
+    use lagrange_core::domain::{KR_ETF_CORE_INSTRUMENTS, Secret};
+
+    use crate::kis_vts::{
+        KIS_VTS_TOKEN_PATH, VtsChannel, VtsCredentials, VtsHttpMethod, VtsHttpRequest,
+        VtsHttpResponse, VtsTransportError,
+    };
+
+    #[derive(Debug, Clone)]
+    #[allow(dead_code)]
+    struct RecordedBrokerRequest {
+        method: VtsHttpMethod,
+        path: String,
+        tr_id: Option<String>,
+        query: Vec<(String, String)>,
+    }
+
+    impl RecordedBrokerRequest {
+        fn query_value(&self, key: &str) -> Option<&str> {
+            self.query
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    #[allow(dead_code)]
+    struct OrderPost {
+        side_code: String,
+        tr_id: String,
+        symbol: String,
+        quantity: u64,
+        price: i64,
+        body: JsonValue,
+    }
+
+    struct BrokerState {
+        nass_amt: i64,
+        holdings: Vec<JsonValue>,
+        buyable_qty: u64,
+        buyable_amt: i64,
+        submit_fail: bool,
+        submit_rejected: bool,
+        fill_on_order: bool,
+        daily_orders: Vec<JsonValue>,
+        next_order_no: u32,
+        requests: Vec<RecordedBrokerRequest>,
+        order_posts: Vec<OrderPost>,
+    }
+
+    #[derive(Clone)]
+    struct MockBroker {
+        state: Arc<Mutex<BrokerState>>,
+    }
+
+    impl MockBroker {
+        fn new_default() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(BrokerState {
+                    nass_amt: 10_000_000,
+                    holdings: vec![json!({
+                        "pdno": "114260",
+                        "prdt_name": "KODEX 200",
+                        "hldg_qty": "500",
+                        "ord_psbl_qty": "500",
+                        "prpr": "10000"
+                    })],
+                    buyable_qty: 100_000,
+                    buyable_amt: 1_000_000_000,
+                    submit_fail: false,
+                    submit_rejected: false,
+                    fill_on_order: true,
+                    daily_orders: Vec::new(),
+                    next_order_no: 1,
+                    requests: Vec::new(),
+                    order_posts: Vec::new(),
+                })),
+            }
+        }
+
+        fn set_buyable(&self, quantity: u64, amount: i64) {
+            let mut state = self.state.lock().expect("lock");
+            state.buyable_qty = quantity;
+            state.buyable_amt = amount;
+        }
+
+        fn set_submit_fail(&self, fail: bool) {
+            self.state.lock().expect("lock").submit_fail = fail;
+        }
+
+        fn set_submit_rejected(&self, rejected: bool) {
+            self.state.lock().expect("lock").submit_rejected = rejected;
+        }
+
+        fn set_fill_on_order(&self, fill: bool) {
+            self.state.lock().expect("lock").fill_on_order = fill;
+        }
+
+        fn set_daily_orders(&self, orders: Vec<JsonValue>) {
+            self.state.lock().expect("lock").daily_orders = orders;
+        }
+
+        fn order_posts(&self) -> Vec<OrderPost> {
+            self.state.lock().expect("lock").order_posts.clone()
+        }
+
+        fn requests(&self) -> Vec<RecordedBrokerRequest> {
+            self.state.lock().expect("lock").requests.clone()
+        }
+    }
+
+    fn token_response() -> VtsHttpResponse {
+        VtsHttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"access_token":"fixture-token","expires_in":86400}"#.to_vec(),
+        }
+    }
+
+    fn vts_response(body: JsonValue, tr_cont: &str) -> VtsHttpResponse {
+        VtsHttpResponse {
+            status: 200,
+            headers: vec![("tr_cont".to_owned(), tr_cont.to_owned())],
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    #[async_trait]
+    impl VtsHttpTransport for MockBroker {
+        async fn send(
+            &self,
+            request: VtsHttpRequest,
+        ) -> Result<VtsHttpResponse, VtsTransportError> {
+            let mut state = self.state.lock().expect("lock");
+            state.requests.push(RecordedBrokerRequest {
+                method: request.method,
+                path: request.path.clone(),
+                tr_id: request.header("tr_id").map(str::to_owned),
+                query: request.query.clone(),
+            });
+            if request.path == KIS_VTS_TOKEN_PATH {
+                return Ok(token_response());
+            }
+            if request.path == VtsChannel::InquireBalance.path() {
+                let body = json!({
+                    "rt_cd": "0",
+                    "output1": state.holdings.clone(),
+                    "output2": [{
+                        "nass_amt": state.nass_amt.to_string(),
+                        "dnca_tot_amt": "1000000"
+                    }]
+                });
+                return Ok(vts_response(body, "D"));
+            }
+            if request.path == VtsChannel::InquireBuyable.path() {
+                let body = json!({
+                    "rt_cd": "0",
+                    "output": {
+                        "nrcvb_buy_qty": state.buyable_qty.to_string(),
+                        "nrcvb_buy_amt": state.buyable_amt.to_string()
+                    }
+                });
+                return Ok(vts_response(body, "D"));
+            }
+            if request.path == VtsChannel::InquireDailyOrders.path() {
+                let branch_filter = request
+                    .query
+                    .iter()
+                    .find(|(key, _)| key == "ORD_GNO_BRNO")
+                    .map(|(_, value)| value.as_str())
+                    .unwrap_or("");
+                let order_filter = request
+                    .query
+                    .iter()
+                    .find(|(key, _)| key == "ODNO")
+                    .map(|(_, value)| value.as_str())
+                    .unwrap_or("");
+                let rows = state
+                    .daily_orders
+                    .iter()
+                    .filter(|row| {
+                        (branch_filter.is_empty()
+                            || row.get("ord_gno_brno").and_then(JsonValue::as_str)
+                                == Some(branch_filter))
+                            && (order_filter.is_empty()
+                                || row.get("odno").and_then(JsonValue::as_str)
+                                    == Some(order_filter))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                return Ok(vts_response(json!({"rt_cd": "0", "output1": rows}), "D"));
+            }
+            if request.path == VtsChannel::OrderCashBuy.path() {
+                let tr_id = request.header("tr_id").unwrap_or_default().to_owned();
+                let body: JsonValue = serde_json::from_slice(request.body.expose())
+                    .map_err(|_| VtsTransportError::RequestFailed)?;
+                let side_code = if tr_id == VtsChannel::OrderCashSell.tr_id() {
+                    "01"
+                } else {
+                    "02"
+                };
+                let symbol = body
+                    .get("PDNO")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let quantity = body
+                    .get("ORD_QTY")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let price = body
+                    .get("ORD_UNPR")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .unwrap_or(0);
+                state.order_posts.push(OrderPost {
+                    side_code: side_code.to_owned(),
+                    tr_id: tr_id.clone(),
+                    symbol: symbol.clone(),
+                    quantity,
+                    price,
+                    body,
+                });
+                if state.submit_rejected {
+                    return Ok(VtsHttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: json!({"rt_cd": "1", "msg1": "order rejected"})
+                            .to_string()
+                            .into_bytes(),
+                    });
+                }
+                if state.submit_fail {
+                    return Err(VtsTransportError::RequestFailed);
+                }
+                let order_sequence = state.next_order_no;
+                let order_no = format!("{order_sequence:010}");
+                state.next_order_no += 1;
+                let filled = state.fill_on_order;
+                let order_row = json!({
+                    "ord_dt": "20261223",
+                    "ord_gno_brno": "00950",
+                    "odno": order_no.as_str(),
+                    "ord_tmd": "090000",
+                    "pdno": symbol.as_str(),
+                    "sll_buy_dvsn_cd": side_code,
+                    "ord_qty": quantity.to_string(),
+                    "ord_unpr": price.to_string(),
+                    "tot_ccld_qty": if filled { quantity.to_string() } else { "0".to_owned() },
+                    "avg_prvs": if filled { price.to_string() } else { "0".to_owned() },
+                    "rmn_qty": if filled { "0".to_owned() } else { quantity.to_string() },
+                    "cncl_cfrm_qty": "0",
+                    "rjct_qty": "0"
+                });
+                state.daily_orders.push(order_row);
+                return Ok(vts_response(
+                    json!({
+                        "rt_cd": "0",
+                        "output": {
+                            "KRX_FWDG_ORD_ORGNO": "00950",
+                            "ODNO": order_no.as_str(),
+                            "ORD_TMD": "090000"
+                        }
+                    }),
+                    "D",
+                ));
+            }
+            Err(VtsTransportError::ForbiddenRequest)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn daily_order_row(
+        order_no: &str,
+        symbol: &str,
+        side_code: &str,
+        quantity: u64,
+        price: i64,
+        filled_qty: u64,
+        remaining_qty: u64,
+        cancelled_qty: u64,
+        rejected_qty: u64,
+        order_date: &str,
+    ) -> JsonValue {
+        let avg_prvs = if filled_qty > 0 {
+            price.to_string()
+        } else {
+            "0".to_owned()
+        };
+        json!({
+            "ord_dt": order_date,
+            "ord_gno_brno": "00950",
+            "odno": order_no,
+            "ord_tmd": "090000",
+            "pdno": symbol,
+            "sll_buy_dvsn_cd": side_code,
+            "ord_qty": quantity.to_string(),
+            "ord_unpr": price.to_string(),
+            "tot_ccld_qty": filled_qty.to_string(),
+            "avg_prvs": avg_prvs,
+            "rmn_qty": remaining_qty.to_string(),
+            "cncl_cfrm_qty": cancelled_qty.to_string(),
+            "rjct_qty": rejected_qty.to_string()
+        })
+    }
+
+    fn filled_daily_order(
+        order_no: &str,
+        symbol: &str,
+        side_code: &str,
+        quantity: u64,
+        price: i64,
+        order_date: &str,
+    ) -> JsonValue {
+        json!({
+            "ord_dt": order_date,
+            "ord_gno_brno": "00950",
+            "odno": order_no,
+            "ord_tmd": "090000",
+            "pdno": symbol,
+            "sll_buy_dvsn_cd": side_code,
+            "ord_qty": quantity.to_string(),
+            "ord_unpr": price.to_string(),
+            "tot_ccld_qty": quantity.to_string(),
+            "avg_prvs": price.to_string(),
+            "rmn_qty": "0",
+            "cncl_cfrm_qty": "0",
+            "rjct_qty": "0"
+        })
+    }
+
+    struct StoreState {
+        control: VtsControlRow,
+        intents: Vec<VtsOrderIntentRow>,
+        legs: Vec<VtsOrderLegRow>,
+        snapshots: Vec<NewVtsAccountSnapshot>,
+    }
+
+    #[derive(Clone)]
+    struct FakeStore {
+        state: Arc<Mutex<StoreState>>,
+    }
+
+    impl FakeStore {
+        fn new(control: VtsControlRow, intents: Vec<VtsOrderIntentRow>) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(StoreState {
+                    control,
+                    intents,
+                    legs: Vec::new(),
+                    snapshots: Vec::new(),
+                })),
+            }
+        }
+
+        fn control(&self) -> VtsControlRow {
+            self.state.lock().expect("lock").control.clone()
+        }
+
+        fn set_cancel_requested(&self, intent_id: Uuid, cancel_requested: bool) {
+            let mut state = self.state.lock().expect("lock");
+            if let Some(intent) = state
+                .intents
+                .iter_mut()
+                .find(|intent| intent.intent_id == intent_id)
+            {
+                intent.cancel_requested = cancel_requested;
+            }
+        }
+
+        fn push_intent(&self, intent: VtsOrderIntentRow) {
+            self.state.lock().expect("lock").intents.push(intent);
+        }
+
+        fn single_intent(&self) -> VtsOrderIntentRow {
+            self.state.lock().expect("lock").intents[0].clone()
+        }
+
+        fn legs(&self) -> Vec<VtsOrderLegRow> {
+            self.state.lock().expect("lock").legs.clone()
+        }
+
+        fn snapshots(&self) -> Vec<NewVtsAccountSnapshot> {
+            self.state.lock().expect("lock").snapshots.clone()
+        }
+    }
+
+    #[async_trait]
+    impl VtsStore for FakeStore {
+        async fn get_control(&self) -> Result<VtsControlRow, VtsDbError> {
+            Ok(self.control())
+        }
+
+        async fn bind_account_fingerprint_if_absent(
+            &self,
+            fingerprint: &str,
+        ) -> Result<bool, VtsDbError> {
+            let mut state = self.state.lock().expect("lock");
+            if state.control.account_fingerprint.is_none() {
+                state.control.account_fingerprint = Some(fingerprint.to_owned());
+                state.control.updated_at = Utc::now();
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        async fn insert_account_snapshot(
+            &self,
+            snapshot: &NewVtsAccountSnapshot,
+        ) -> Result<(), VtsDbError> {
+            self.state
+                .lock()
+                .expect("lock")
+                .snapshots
+                .push(snapshot.clone());
+            Ok(())
+        }
+
+        async fn find_active_intent(&self) -> Result<Option<VtsOrderIntentRow>, VtsDbError> {
+            let state = self.state.lock().expect("lock");
+            Ok(state
+                .intents
+                .iter()
+                .find(|intent| {
+                    matches!(
+                        intent.status.as_str(),
+                        "CLAIMED" | "SELLING" | "BUYING" | "UNKNOWN_LOCKED"
+                    )
+                })
+                .cloned())
+        }
+
+        async fn get_intent(&self, intent_id: Uuid) -> Result<VtsOrderIntentRow, VtsDbError> {
+            let state = self.state.lock().expect("lock");
+            state
+                .intents
+                .iter()
+                .find(|intent| intent.intent_id == intent_id)
+                .cloned()
+                .ok_or(VtsDbError::InvalidRow)
+        }
+
+        async fn claim_next_approved_intent(
+            &self,
+            execution_date: NaiveDate,
+        ) -> Result<Option<VtsOrderIntentRow>, VtsDbError> {
+            let mut state = self.state.lock().expect("lock");
+            if state.intents.iter().any(|intent| {
+                matches!(
+                    intent.status.as_str(),
+                    "CLAIMED" | "SELLING" | "BUYING" | "UNKNOWN_LOCKED"
+                )
+            }) {
+                return Ok(None);
+            }
+            let candidate_id = state
+                .intents
+                .iter()
+                .filter(|intent| {
+                    intent.status == "APPROVED"
+                        && !intent.cancel_requested
+                        && intent.execution_date == execution_date
+                })
+                .min_by(|left, right| {
+                    left.approved_at
+                        .cmp(&right.approved_at)
+                        .then_with(|| left.intent_id.cmp(&right.intent_id))
+                })
+                .map(|intent| intent.intent_id);
+            let Some(intent_id) = candidate_id else {
+                return Ok(None);
+            };
+            let intent = state
+                .intents
+                .iter_mut()
+                .find(|intent| intent.intent_id == intent_id)
+                .expect("intent exists");
+            intent.status = "CLAIMED".to_owned();
+            intent.claimed_at = Some(Utc::now());
+            Ok(Some(intent.clone()))
+        }
+
+        async fn set_intent_status(
+            &self,
+            intent_id: Uuid,
+            status: &str,
+            error_code: Option<&str>,
+        ) -> Result<(), VtsDbError> {
+            let mut state = self.state.lock().expect("lock");
+            let intent = state
+                .intents
+                .iter_mut()
+                .find(|intent| intent.intent_id == intent_id)
+                .ok_or(VtsDbError::InvalidRow)?;
+            intent.status = status.to_owned();
+            intent.error_code = error_code.map(str::to_owned);
+            Ok(())
+        }
+
+        async fn complete_intent(
+            &self,
+            intent_id: Uuid,
+            status: &str,
+            error_code: Option<&str>,
+        ) -> Result<(), VtsDbError> {
+            let mut state = self.state.lock().expect("lock");
+            let intent = state
+                .intents
+                .iter_mut()
+                .find(|intent| intent.intent_id == intent_id)
+                .ok_or(VtsDbError::InvalidRow)?;
+            intent.status = status.to_owned();
+            intent.error_code = error_code.map(str::to_owned);
+            intent.completed_at = Some(Utc::now());
+            Ok(())
+        }
+
+        async fn list_legs_for_intent(
+            &self,
+            intent_id: Uuid,
+        ) -> Result<Vec<VtsOrderLegRow>, VtsDbError> {
+            let state = self.state.lock().expect("lock");
+            let mut legs = state
+                .legs
+                .iter()
+                .filter(|leg| leg.intent_id == intent_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            legs.sort_by_key(|leg| leg.sequence_no);
+            Ok(legs)
+        }
+
+        async fn insert_leg(&self, leg: &NewVtsOrderLeg) -> Result<VtsOrderLegRow, VtsDbError> {
+            let row = VtsOrderLegRow {
+                leg_id: leg.leg_id,
+                intent_id: leg.intent_id,
+                sequence_no: leg.sequence_no,
+                side: leg.side.as_str().to_owned(),
+                symbol: leg.symbol.clone(),
+                planned_qty: leg.planned_qty,
+                limit_price_krw: leg.limit_price_krw,
+                filled_qty: 0,
+                avg_fill_price_krw: None,
+                cancelled_qty: 0,
+                remaining_qty: leg.planned_qty,
+                rejected_qty: 0,
+                state: "PENDING".to_owned(),
+                reconciliation_state: "not_required".to_owned(),
+                broker_order_date: None,
+                broker_branch_no: None,
+                broker_order_no: None,
+                broker_order_time: None,
+                error_code: None,
+                updated_at: Utc::now(),
+            };
+            self.state.lock().expect("lock").legs.push(row.clone());
+            Ok(row)
+        }
+
+        async fn update_leg_execution(
+            &self,
+            leg_id: Uuid,
+            update: &LegExecutionUpdate,
+        ) -> Result<(), VtsDbError> {
+            let mut state = self.state.lock().expect("lock");
+            let leg = state
+                .legs
+                .iter_mut()
+                .find(|leg| leg.leg_id == leg_id)
+                .ok_or(VtsDbError::InvalidRow)?;
+            apply_leg_update(leg, update);
+            leg.updated_at = Utc::now();
+            Ok(())
+        }
+
+        async fn count_daily_submitted_legs(
+            &self,
+            execution_date: NaiveDate,
+        ) -> Result<usize, VtsDbError> {
+            let state = self.state.lock().expect("lock");
+            let intent_ids = state
+                .intents
+                .iter()
+                .filter(|intent| intent.execution_date == execution_date)
+                .map(|intent| intent.intent_id)
+                .collect::<BTreeSet<_>>();
+            Ok(state
+                .legs
+                .iter()
+                .filter(|leg| {
+                    intent_ids.contains(&leg.intent_id)
+                        && leg.state != "PENDING"
+                        && leg.state != "SKIPPED_SELL_HALT"
+                })
+                .count())
+        }
+
+        async fn list_known_broker_order_identities(
+            &self,
+            order_date: NaiveDate,
+        ) -> Result<Vec<BrokerOrderIdentity>, VtsDbError> {
+            let state = self.state.lock().expect("lock");
+            let mut identities = Vec::new();
+            for leg in &state.legs {
+                if let Some(identity) = leg.broker_identity()
+                    && identity.order_date == order_date
+                {
+                    identities.push(identity);
+                }
+            }
+            Ok(identities)
+        }
+    }
+
+    fn test_date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 23).expect("date")
+    }
+
+    fn control_row(kill_switch: bool, fingerprint: Option<String>) -> VtsControlRow {
+        VtsControlRow {
+            id: 1,
+            kill_switch,
+            account_fingerprint: fingerprint,
+            price_mode: "prior_close".to_owned(),
+            limit_buffer_bps: 0,
+            min_dispersed_nav_krw: 5_000_000,
+            max_concentrated_positions: 3,
+            max_account_nav_krw: None,
+            max_single_order_krw: None,
+            max_daily_turnover_bps: None,
+            max_daily_orders: None,
+            max_reference_gap_bps: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn fixture_credentials(cano: &str) -> VtsCredentials {
+        VtsCredentials::new(
+            Secret::new("fixture-app-key".to_owned()),
+            Secret::new("fixture-app-secret".to_owned()),
+            Secret::new(cano.to_owned()),
+            Secret::new("01".to_owned()),
+        )
+        .expect("valid credentials")
+    }
+
+    fn fingerprint(cano: &str) -> String {
+        fixture_credentials(cano).fingerprint().as_str().to_owned()
+    }
+
+    fn intent_targets_json() -> JsonValue {
+        let targets = KR_ETF_CORE_INSTRUMENTS
+            .iter()
+            .map(|canonical| {
+                let instrument_id = InstrumentId::parse(canonical).expect("instrument");
+                let weight = if instrument_id.symbol() == "069500" {
+                    1_000_000
+                } else {
+                    0
+                };
+                json!({
+                    "instrument_id": canonical,
+                    "target_weight_ppm": weight,
+                    "close_krw": 10_000
+                })
+            })
+            .collect::<Vec<_>>();
+        JsonValue::Array(targets)
+    }
+
+    fn approved_intent(execution_date: NaiveDate) -> VtsOrderIntentRow {
+        VtsOrderIntentRow {
+            intent_id: Uuid::new_v4(),
+            publication_id: Uuid::new_v4(),
+            strategy_id: "equal_weight".to_owned(),
+            as_of: execution_date.pred_opt().unwrap_or(execution_date),
+            execution_date,
+            target_snapshot_sha256: format!("sha256:{}", "0".repeat(64)),
+            targets_json: intent_targets_json(),
+            price_mode: "prior_close".to_owned(),
+            limit_buffer_bps: 0,
+            status: "APPROVED".to_owned(),
+            cancel_requested: false,
+            approved_at: Utc::now(),
+            claimed_at: None,
+            completed_at: None,
+            error_code: None,
+        }
+    }
+
+    fn make_worker(
+        broker: MockBroker,
+        store: FakeStore,
+        kill_file: PathBuf,
+        cano: &str,
+    ) -> VtsWorker<MockBroker, FakeStore> {
+        let client =
+            KisVtsClient::with_min_interval(broker, fixture_credentials(cano), Duration::ZERO);
+        let kst = FixedOffset::east_opt(9 * 3600).expect("kst");
+        let fixed_now = kst
+            .with_ymd_and_hms(2026, 12, 23, 9, 0, 0)
+            .single()
+            .expect("timestamp");
+        let clock: KstClock = Arc::new(move || fixed_now);
+        VtsWorker::with_clock(client, store, kill_file, clock)
+    }
+
+    #[tokio::test]
+    async fn account_fingerprint_binds_first_boot_and_mismatch_blocks_orders() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let expected = fingerprint("50123456");
+        let store = FakeStore::new(control_row(false, None), Vec::new());
+        let worker = make_worker(
+            MockBroker::new_default(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        worker.verify_account_binding().await.expect("bind");
+        assert_eq!(
+            store.control().account_fingerprint.as_deref(),
+            Some(expected.as_str())
+        );
+        worker
+            .verify_account_binding()
+            .await
+            .expect("idempotent bind");
+
+        let intent = approved_intent(test_date());
+        let intent_id = intent.intent_id;
+        let broker = MockBroker::new_default();
+        let store = FakeStore::new(control_row(false, Some(expected)), vec![intent]);
+        let mismatch_worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123457",
+        );
+        let error = mismatch_worker
+            .run_tick()
+            .await
+            .expect_err("fingerprint mismatch fails closed");
+        assert!(matches!(error, WorkerError::AccountFingerprintMismatch));
+        assert!(broker.order_posts().is_empty());
+        let stored = store
+            .state
+            .lock()
+            .expect("lock")
+            .intents
+            .iter()
+            .find(|row| row.intent_id == intent_id)
+            .cloned()
+            .expect("intent");
+        assert_eq!(stored.status, "APPROVED");
+    }
+
+    #[tokio::test]
+    async fn kill_switch_and_kill_file_prevent_any_order_post() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let date = test_date();
+
+        let broker = MockBroker::new_default();
+        let store = FakeStore::new(
+            control_row(true, Some(bound.clone())),
+            vec![approved_intent(date)],
+        );
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::IdleKilled);
+        assert!(broker.order_posts().is_empty());
+        assert_eq!(store.single_intent().status, "APPROVED");
+
+        let broker = MockBroker::new_default();
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![approved_intent(date)]);
+        let kill_file = temp.path().join("executor.kill");
+        std::fs::write(&kill_file, b"stop").expect("kill file");
+        let worker = make_worker(broker.clone(), store.clone(), kill_file, "50123456");
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::IdleKilled);
+        assert!(broker.order_posts().is_empty());
+        assert_eq!(store.single_intent().status, "APPROVED");
+    }
+
+    #[tokio::test]
+    async fn sells_execute_before_buys_and_completed_intent_marks_all_filled() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        let store = FakeStore::new(
+            control_row(false, Some(bound)),
+            vec![approved_intent(test_date())],
+        );
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Completed);
+
+        let posts = broker.order_posts();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].side_code, "01");
+        assert_eq!(posts[0].tr_id, "VTTC0011U");
+        assert_eq!(posts[0].symbol, "114260");
+        assert_eq!(posts[0].quantity, 500);
+        assert_eq!(posts[0].price, 10_000);
+        assert_eq!(
+            posts[0].body.get("SLL_TYPE").and_then(JsonValue::as_str),
+            Some("01")
+        );
+        assert_eq!(posts[1].side_code, "02");
+        assert_eq!(posts[1].tr_id, "VTTC0012U");
+        assert_eq!(posts[1].symbol, "069500");
+        assert_eq!(posts[1].quantity, 1_000);
+        assert_eq!(posts[1].price, 10_000);
+        assert!(posts[1].body.get("SLL_TYPE").is_none());
+
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "COMPLETED");
+        assert!(intent.completed_at.is_some());
+        assert!(intent.error_code.is_none());
+
+        let legs = store.legs();
+        assert_eq!(legs.len(), 2);
+        assert!(legs.iter().all(|leg| leg.state == "FILLED"));
+        assert!(legs.iter().all(|leg| leg.filled_qty == leg.planned_qty));
+        assert!(legs.iter().all(|leg| leg.remaining_qty == 0));
+        assert!(legs.iter().all(|leg| leg.avg_fill_price_krw.is_some()));
+        assert!(legs.iter().all(|leg| {
+            leg.broker_order_no
+                .as_deref()
+                .is_some_and(|order_no| order_no.len() == 10)
+        }));
+
+        let snapshots = store.snapshots();
+        assert!(snapshots.len() >= 2);
+        assert!(
+            snapshots
+                .iter()
+                .all(|snapshot| snapshot.read_state == "current")
+        );
+        let holdings = snapshots[0].holdings_json.as_array().expect("holdings");
+        assert_eq!(holdings[0]["symbol"].as_str(), Some("114260"));
+        assert_eq!(holdings[0]["quantity"].as_u64(), Some(500));
+        assert_eq!(holdings[0]["orderable_quantity"].as_u64(), Some(500));
+        assert_eq!(holdings[0]["reference_price_krw"].as_i64(), Some(10_000));
+        assert!(holdings[0].get("name").is_some());
+    }
+
+    #[tokio::test]
+    async fn incomplete_sell_phase_halts_all_buys_as_skipped() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_fill_on_order(false);
+        let store = FakeStore::new(
+            control_row(false, Some(bound)),
+            vec![approved_intent(test_date())],
+        );
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Active);
+
+        let posts = broker.order_posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].side_code, "01");
+
+        let legs = store.legs();
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].state, "OPEN");
+        assert_eq!(legs[0].filled_qty, 0);
+        assert_eq!(legs[0].remaining_qty, 500);
+        assert_eq!(legs[1].state, "PENDING");
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "SELLING");
+        assert!(intent.completed_at.is_none());
+
+        broker.set_daily_orders(vec![daily_order_row(
+            "0000000001",
+            "114260",
+            "01",
+            500,
+            10_000,
+            0,
+            0,
+            500,
+            0,
+            "20261223",
+        )]);
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Halted);
+        assert_eq!(broker.order_posts().len(), 1);
+
+        let legs = store.legs();
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].state, "CANCELLED");
+        assert_eq!(legs[0].cancelled_qty, 500);
+        assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
+
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "HALTED");
+        assert_eq!(intent.error_code.as_deref(), Some("SELL_PHASE_INCOMPLETE"));
+        assert!(intent.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn open_sell_leg_resumes_buy_phase_when_filled_on_later_tick() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_fill_on_order(false);
+        let store = FakeStore::new(
+            control_row(false, Some(bound)),
+            vec![approved_intent(test_date())],
+        );
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Active);
+        assert_eq!(broker.order_posts().len(), 1);
+        assert_eq!(store.single_intent().status, "SELLING");
+        assert_eq!(store.legs()[0].state, "OPEN");
+
+        broker.set_fill_on_order(true);
+        broker.set_daily_orders(vec![daily_order_row(
+            "0000000001",
+            "114260",
+            "01",
+            500,
+            10_000,
+            500,
+            0,
+            0,
+            0,
+            "20261223",
+        )]);
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Completed);
+
+        let posts = broker.order_posts();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].side_code, "01");
+        assert_eq!(posts[1].side_code, "02");
+        assert_eq!(posts[1].symbol, "069500");
+
+        let legs = store.legs();
+        assert!(legs.iter().all(|leg| leg.state == "FILLED"));
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "COMPLETED");
+        assert!(intent.error_code.is_none());
+        assert!(intent.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn active_intent_with_unknown_leg_promotes_to_unknown_locked_and_reconciles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_daily_orders(vec![daily_order_row(
+            "0000000001",
+            "114260",
+            "01",
+            500,
+            10_000,
+            500,
+            0,
+            0,
+            0,
+            "20261223",
+        )]);
+        let mut intent = approved_intent(test_date());
+        intent.status = "SELLING".to_owned();
+        intent.claimed_at = Some(Utc::now());
+        let intent_id = intent.intent_id;
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+        let sell_leg = store
+            .insert_leg(&NewVtsOrderLeg {
+                leg_id: Uuid::new_v4(),
+                intent_id,
+                sequence_no: 0,
+                side: OrderSide::Sell,
+                symbol: "114260".to_owned(),
+                planned_qty: 500,
+                limit_price_krw: 10_000,
+            })
+            .await
+            .expect("sell leg");
+        store
+            .insert_leg(&NewVtsOrderLeg {
+                leg_id: Uuid::new_v4(),
+                intent_id,
+                sequence_no: 1,
+                side: OrderSide::Buy,
+                symbol: "069500".to_owned(),
+                planned_qty: 1_000,
+                limit_price_krw: 10_000,
+            })
+            .await
+            .expect("buy leg");
+        let mut unknown_update = LegExecutionUpdate::from_leg(&sell_leg);
+        unknown_update.state = "UNKNOWN".to_owned();
+        unknown_update.reconciliation_state = "unresolved".to_owned();
+        unknown_update.error_code = Some("SUBMISSION_AMBIGUOUS".to_owned());
+        store
+            .update_leg_execution(sell_leg.leg_id, &unknown_update)
+            .await
+            .expect("lock unknown");
+
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Reconciled);
+        assert!(broker.order_posts().is_empty());
+
+        let legs = store.legs();
+        assert_eq!(legs[0].state, "FILLED");
+        assert_eq!(legs[0].reconciliation_state, "reconciled");
+        assert_eq!(legs[0].broker_order_no.as_deref(), Some("0000000001"));
+        assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "HALTED");
+        assert_eq!(
+            intent.error_code.as_deref(),
+            Some("RECONCILED_MANUAL_REVIEW")
+        );
+        assert!(intent.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn broker_rejected_order_halts_without_unknown_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_submit_rejected(true);
+        let store = FakeStore::new(
+            control_row(false, Some(bound)),
+            vec![approved_intent(test_date())],
+        );
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Halted);
+        assert_eq!(broker.order_posts().len(), 1);
+
+        let legs = store.legs();
+        assert_eq!(legs[0].state, "REJECTED");
+        assert_eq!(legs[0].error_code.as_deref(), Some("BROKER_REJECTED"));
+        assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
+        assert!(!legs.iter().any(|leg| leg.state == "UNKNOWN"));
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "HALTED");
+        assert_eq!(intent.error_code.as_deref(), Some("BROKER_REJECTED"));
+        assert!(intent.completed_at.is_some());
+    }
+
+    #[test]
+    fn leg_state_from_broker_maps_terminal_partial_cancel_and_reject() {
+        assert_eq!(leg_state_from_broker(2, 2, 0, 0, 0), "FILLED");
+        assert_eq!(leg_state_from_broker(2, 1, 1, 0, 0), "CANCELLED");
+        assert_eq!(leg_state_from_broker(2, 1, 0, 1, 0), "REJECTED");
+        assert_eq!(leg_state_from_broker(2, 1, 0, 0, 1), "PARTIALLY_FILLED");
+        assert_eq!(leg_state_from_broker(2, 0, 1, 0, 1), "CANCELLED");
+        assert_eq!(leg_state_from_broker(2, 0, 0, 1, 1), "REJECTED");
+        assert_eq!(leg_state_from_broker(2, 0, 0, 0, 2), "OPEN");
+    }
+
+    #[tokio::test]
+    async fn insufficient_buyable_quantity_halts_buy_leg() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        broker.set_buyable(100_000, 5_000_000);
+        let store = FakeStore::new(
+            control_row(false, Some(bound)),
+            vec![approved_intent(test_date())],
+        );
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Halted);
+
+        let posts = broker.order_posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].side_code, "01");
+
+        let buyable_request = broker
+            .requests()
+            .into_iter()
+            .find(|request| request.tr_id.as_deref() == Some("VTTC8908R"))
+            .expect("buyable request");
+        assert_eq!(buyable_request.query_value("PDNO"), Some("069500"));
+        assert_eq!(buyable_request.query_value("ORD_UNPR"), Some(""));
+        assert_eq!(buyable_request.query_value("ORD_DVSN"), Some("01"));
+        assert_eq!(
+            buyable_request.query_value("CMA_EVLU_AMT_ICLD_YN"),
+            Some("N")
+        );
+        assert_eq!(buyable_request.query_value("OVRS_ICLD_YN"), Some("N"));
+
+        let legs = store.legs();
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].state, "FILLED");
+        assert_eq!(legs[1].state, "REJECTED");
+        assert_eq!(
+            legs[1].error_code.as_deref(),
+            Some("BUYABLE_QUANTITY_INSUFFICIENT")
+        );
+
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "HALTED");
+        assert_eq!(
+            intent.error_code.as_deref(),
+            Some("BUYABLE_QUANTITY_INSUFFICIENT")
+        );
+        assert!(intent.completed_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_submission_locks_unknown_and_reconciles_only_with_exact_single_evidence() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let date = test_date();
+        let broker = MockBroker::new_default();
+        broker.set_submit_fail(true);
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![approved_intent(date)]);
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::UnknownLocked);
+        assert_eq!(broker.order_posts().len(), 1);
+        let legs = store.legs();
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].state, "UNKNOWN");
+        assert_eq!(legs[0].reconciliation_state, "unresolved");
+        assert_eq!(legs[0].error_code.as_deref(), Some("SUBMISSION_AMBIGUOUS"));
+        assert_eq!(legs[1].state, "PENDING");
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "UNKNOWN_LOCKED");
+        assert_eq!(intent.error_code.as_deref(), Some("SUBMISSION_AMBIGUOUS"));
+        assert!(intent.completed_at.is_none());
+
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::UnknownLocked);
+        assert_eq!(broker.order_posts().len(), 1);
+        assert_eq!(store.single_intent().status, "UNKNOWN_LOCKED");
+
+        broker.set_daily_orders(vec![
+            filled_daily_order("0000000001", "114260", "01", 500, 10_000, "20261223"),
+            filled_daily_order("0000000002", "114260", "01", 500, 10_000, "20261223"),
+        ]);
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::UnknownLocked);
+        assert_eq!(broker.order_posts().len(), 1);
+        assert_eq!(store.legs()[0].state, "UNKNOWN");
+        assert_eq!(store.legs()[0].reconciliation_state, "unresolved");
+        assert_eq!(store.single_intent().status, "UNKNOWN_LOCKED");
+
+        broker.set_daily_orders(vec![
+            filled_daily_order("0000000001", "114260", "01", 500, 10_000, "20261223"),
+            filled_daily_order("0000000002", "069500", "02", 1_000, 10_000, "20261223"),
+        ]);
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Reconciled);
+        assert_eq!(broker.order_posts().len(), 1);
+        let legs = store.legs();
+        assert_eq!(legs[0].state, "FILLED");
+        assert_eq!(legs[0].reconciliation_state, "reconciled");
+        assert_eq!(legs[0].broker_order_no.as_deref(), Some("0000000001"));
+        assert_eq!(legs[0].filled_qty, 500);
+        assert_eq!(legs[1].state, "SKIPPED_SELL_HALT");
+        let intent = store.single_intent();
+        assert_eq!(intent.status, "HALTED");
+        assert_eq!(
+            intent.error_code.as_deref(),
+            Some("RECONCILED_MANUAL_REVIEW")
+        );
+        assert!(intent.completed_at.is_some());
+
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Idle);
+        assert_eq!(broker.order_posts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_requested_intent_is_not_claimed_or_submitted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let date = test_date();
+        let broker = MockBroker::new_default();
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![approved_intent(date)]);
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let intent_id = store.single_intent().intent_id;
+        store.set_cancel_requested(intent_id, true);
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Idle);
+        assert!(broker.order_posts().is_empty());
+        assert_eq!(store.single_intent().status, "APPROVED");
+    }
+
+    #[tokio::test]
+    async fn balance_read_failure_persists_unavailable_snapshot_without_claiming() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let date = test_date();
+        let broker = MockBroker::new_default();
+        broker.set_submit_fail(false);
+        {
+            let mut state = broker.state.lock().expect("lock");
+            state.holdings = vec![json!({
+                "pdno": "BAD",
+                "prdt_name": "broken",
+                "hldg_qty": "1",
+                "ord_psbl_qty": "1",
+                "prpr": "10000"
+            })];
+        }
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![approved_intent(date)]);
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+        let outcome = worker.run_tick().await.expect("clean tick");
+        assert_eq!(outcome, TickOutcome::Idle);
+        assert!(broker.order_posts().is_empty());
+        assert_eq!(store.single_intent().status, "APPROVED");
+        let snapshots = store.snapshots();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].read_state, "unavailable");
+        assert_eq!(snapshots[0].net_asset_krw, 0);
+        assert_eq!(
+            snapshots[0].error_code.as_deref(),
+            Some("BALANCE_MALFORMED_RESPONSE")
+        );
+    }
+}
