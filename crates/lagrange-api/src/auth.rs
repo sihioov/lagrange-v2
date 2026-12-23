@@ -24,6 +24,7 @@ use thiserror::Error;
 pub const DEFAULT_ISSUER: &str = "Lagrange v2";
 pub const SESSION_COOKIE_NAME: &str = "__Host-lagrange_sid";
 pub const SESSION_MAX_AGE_SECS: i64 = 43_200;
+pub const SESSION_IDLE_TIMEOUT_SECS: i64 = 14_400;
 pub const TOTP_PERIOD_SECS: i64 = 30;
 pub const TOTP_DIGITS: u32 = 6;
 pub const MAX_LOGIN_FAILURES: i32 = 5;

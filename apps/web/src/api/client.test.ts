@@ -470,7 +470,7 @@ describe("zod response contracts", () => {
     expect(preview.allowed).toBe(false);
     expect(preview.block_reason).toBe("kill_switch_active");
     expect(preview.account_nav_krw).toBeNull();
-    expect(preview.state).toBe("NO_TRADE");
+    expect(preview.state).toBe("BLOCKED");
     expect(preview.legs).toHaveLength(0);
 
     fetchMock.mockResolvedValueOnce(

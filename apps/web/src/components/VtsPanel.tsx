@@ -294,6 +294,7 @@ export function VtsPanel() {
   const activeTargets = preview?.guard.active_target_count ?? null;
   const guardBlocked = preview?.guard.blocked ?? false;
   const canApprove =
+    !vtsDisabled &&
     preview !== null &&
     preview.allowed &&
     !guardBlocked &&
@@ -633,7 +634,15 @@ export function VtsPanel() {
                     <div className="kv-item">
                       <dt>{t(locale, "vts.previewState")}</dt>
                       <dd>
-                        <Badge tone={preview.state === "PLANNED" ? "accent" : "neutral"}>
+                        <Badge
+                          tone={
+                            preview.state === "PLANNED"
+                              ? "accent"
+                              : preview.state === "BLOCKED"
+                                ? "danger"
+                                : "neutral"
+                          }
+                        >
                           {preview.state}
                         </Badge>
                       </dd>

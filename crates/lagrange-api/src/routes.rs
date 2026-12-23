@@ -633,10 +633,19 @@ async fn require_session(state: &AppState, headers: &HeaderMap) -> Result<AuthCo
         .await
         .map_err(|_| ApiError::internal())?
         .ok_or_else(ApiError::unauthorized)?;
-    if session.revoked_at.is_some() || session.expires_at <= Utc::now() {
+    let now = Utc::now();
+    let idle_deadline = session.last_seen_at + Duration::seconds(auth::SESSION_IDLE_TIMEOUT_SECS);
+    if session.revoked_at.is_some() || session.expires_at <= now || idle_deadline <= now {
         return Err(ApiError::unauthorized());
     }
-    let _ = state.store.touch_session(&session_hash).await;
+    let touched = state
+        .store
+        .touch_session(&session_hash)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    if !touched {
+        return Err(ApiError::unauthorized());
+    }
     let csrf_token = auth::derive_csrf_token(&session_token);
     Ok(AuthContext {
         session,
@@ -669,17 +678,68 @@ async fn audit(
 
 async fn consume_step_up(state: &AppState, totp_code: Option<&str>) -> Result<(), ApiError> {
     let code = totp_code.ok_or_else(ApiError::step_up_required)?;
-    let now = Utc::now().timestamp();
-    let step = auth::verify_totp_code(&state.auth.totp_secret, code, now)
-        .ok_or_else(ApiError::step_up_required)?;
+    let auth_state = state
+        .store
+        .get_auth_state()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let now = Utc::now();
+    if let Some(locked_until) = auth_state.locked_until
+        && locked_until > now
+    {
+        audit(state, "AUTH", "STEPUP_FAIL", "DENIED", Some("LOCKED")).await;
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "AUTH_LOCKED",
+            "authentication temporarily locked",
+        ));
+    }
+
+    let Some(step) = auth::verify_totp_code(&state.auth.totp_secret, code, now.timestamp()) else {
+        let updated = state
+            .store
+            .record_auth_failure(auth::MAX_LOGIN_FAILURES, auth::LOCKOUT_DURATION_SECS)
+            .await
+            .ok();
+        audit(state, "AUTH", "STEPUP_FAIL", "DENIED", Some("TOTP")).await;
+        if updated
+            .and_then(|row| row.locked_until)
+            .is_some_and(|until| until > now)
+        {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "AUTH_LOCKED",
+                "authentication temporarily locked",
+            ));
+        }
+        return Err(ApiError::step_up_required());
+    };
+
     let accepted = state
         .store
         .accept_totp_step(step)
         .await
         .map_err(|_| ApiError::internal())?;
     if accepted {
+        audit(state, "AUTH", "STEPUP_OK", "OK", None).await;
         Ok(())
     } else {
+        let updated = state
+            .store
+            .record_auth_failure(auth::MAX_LOGIN_FAILURES, auth::LOCKOUT_DURATION_SECS)
+            .await
+            .ok();
+        audit(state, "AUTH", "STEPUP_FAIL", "DENIED", Some("TOTP_REPLAY")).await;
+        if updated
+            .and_then(|row| row.locked_until)
+            .is_some_and(|until| until > now)
+        {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "AUTH_LOCKED",
+                "authentication temporarily locked",
+            ));
+        }
         Err(ApiError::step_up_required())
     }
 }
@@ -1890,6 +1950,20 @@ async fn vts_create_intent(
     let ctx = require_session(&state, &headers).await?;
     require_csrf(&headers, &ctx)?;
     let req = parse_json_body(body)?;
+    if !state.vts_enabled {
+        audit(
+            &state,
+            "VTS",
+            "INTENT_APPROVE",
+            "DENIED",
+            Some("VTS_DISABLED"),
+        )
+        .await;
+        return Err(ApiError::conflict(
+            "VTS_DISABLED",
+            "VTS mock execution is disabled on this server",
+        ));
+    }
     if let Err(error) = consume_step_up(&state, req.totp_code.as_deref()).await {
         audit(&state, "VTS", "INTENT_APPROVE", "DENIED", Some("STEP_UP")).await;
         return Err(error);
@@ -3033,6 +3107,14 @@ mod tests {
 
         async fn accept_totp_step(&self, step: i64) -> Result<bool, DbError> {
             let mut state = self.state.lock().unwrap();
+            let now = Utc::now();
+            if state
+                .auth_state
+                .locked_until
+                .is_some_and(|until| until > now)
+            {
+                return Ok(false);
+            }
             if state.auth_state.last_accepted_totp_step < step {
                 state.auth_state.last_accepted_totp_step = step;
                 state.auth_state.failed_attempts = 0;
@@ -3071,6 +3153,7 @@ mod tests {
         ) -> Result<Option<OwnerSessionRow>, DbError> {
             let state = self.state.lock().unwrap();
             let now = Utc::now();
+            let idle_cutoff = now - Duration::seconds(auth::SESSION_IDLE_TIMEOUT_SECS);
             Ok(state
                 .sessions
                 .iter()
@@ -3078,6 +3161,7 @@ mod tests {
                     row.session_hash.as_slice() == session_hash
                         && row.revoked_at.is_none()
                         && row.expires_at > now
+                        && row.last_seen_at > idle_cutoff
                 })
                 .cloned())
         }
@@ -3085,10 +3169,12 @@ mod tests {
         async fn touch_session(&self, session_hash: &[u8]) -> Result<bool, DbError> {
             let mut state = self.state.lock().unwrap();
             let now = Utc::now();
+            let idle_cutoff = now - Duration::seconds(auth::SESSION_IDLE_TIMEOUT_SECS);
             if let Some(row) = state.sessions.iter_mut().find(|row| {
                 row.session_hash.as_slice() == session_hash
                     && row.revoked_at.is_none()
                     && row.expires_at > now
+                    && row.last_seen_at > idle_cutoff
             }) {
                 row.last_seen_at = now;
                 Ok(true)
@@ -4007,7 +4093,8 @@ mod tests {
             holdings_json: json!([]),
             error_code: None,
         });
-        let (state, _dir) = build_test_state(store.clone());
+        let (mut state, _dir) = build_test_state(store.clone());
+        state.vts_enabled = true;
         let router = build_router(state);
         let step = current_step();
         let (cookie, csrf) = login(&router, step).await;
@@ -4091,5 +4178,104 @@ mod tests {
                 && action.as_str() == "INTENT_APPROVED"
                 && outcome.as_str() == "OK"
         }));
+    }
+
+    #[tokio::test]
+    async fn idle_session_expires_after_four_hours() {
+        let store = Arc::new(MockStore::new(true));
+        let (state, _dir) = build_test_state(store.clone());
+        let router = build_router(state);
+        let (cookie, _csrf) = login(&router, current_step()).await;
+
+        {
+            let mut inner = store.state.lock().unwrap();
+            for session in &mut inner.sessions {
+                session.last_seen_at = Utc::now() - Duration::hours(4) - Duration::seconds(1);
+            }
+        }
+
+        let response = router
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/session",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn step_up_failures_lock_out_owner() {
+        let store = Arc::new(MockStore::new(true));
+        let (state, _dir) = build_test_state(store.clone());
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+
+        for attempt in 0..auth::MAX_LOGIN_FAILURES {
+            let response = router
+                .clone()
+                .oneshot(request(
+                    "PATCH",
+                    "/api/v1/vts/control",
+                    Some(&cookie),
+                    Some(&csrf),
+                    Some(json!({"kill_switch": false, "totp_code": "000000"})),
+                ))
+                .await
+                .unwrap();
+            if attempt + 1 < auth::MAX_LOGIN_FAILURES {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            } else {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(response_json(response).await["code"], "AUTH_LOCKED");
+            }
+        }
+
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+        let locked_response = router
+            .oneshot(request(
+                "PATCH",
+                "/api/v1/vts/control",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"kill_switch": false, "totp_code": fresh})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(locked_response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response_json(locked_response).await["code"], "AUTH_LOCKED");
+    }
+
+    #[tokio::test]
+    async fn vts_intent_rejected_when_vts_disabled() {
+        let store = Arc::new(MockStore::new(false));
+        let publication_id = seed_publication(&store);
+        let (state, _dir) = build_test_state(store);
+        assert!(!state.vts_enabled);
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+
+        let response = router
+            .oneshot(request(
+                "POST",
+                "/api/v1/vts/intents",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "publication_id": publication_id,
+                    "execution_date": "2026-12-23",
+                    "totp_code": fresh
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(response).await["code"], "VTS_DISABLED");
     }
 }

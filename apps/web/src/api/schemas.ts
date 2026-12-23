@@ -698,7 +698,7 @@ export const vtsPreviewResponseSchema = vtsPreviewRawSchema.transform((raw) => {
       ? "PLANNED"
       : rawState === "NO_TRADE" || rawState === "NoTrade"
         ? "NO_TRADE"
-        : (rawState ?? "NO_TRADE");
+        : rawState ?? (allowed ? "NO_TRADE" : "BLOCKED");
   return {
     allowed,
     account_nav_krw:

@@ -109,8 +109,9 @@ impl PgAppRepo {
         map_owner_auth_state(&row)
     }
 
-    /// Atomically consumes a TOTP step. Replay is impossible because the
-    /// conditional UPDATE only succeeds when `last_accepted_totp_step < step`.
+    /// Atomically consumes a TOTP step while the owner account is not locked.
+    /// Replay is impossible because the conditional UPDATE only succeeds when
+    /// `last_accepted_totp_step < step` and no active lockout is in effect.
     pub async fn accept_totp_step(&self, step: i64) -> Result<bool, DbError> {
         let row = sqlx::query(
             r#"
@@ -119,7 +120,9 @@ impl PgAppRepo {
                 locked_until = NULL,
                 last_accepted_totp_step = $1,
                 updated_at = now()
-            WHERE id = 1 AND last_accepted_totp_step < $1
+            WHERE id = 1
+              AND last_accepted_totp_step < $1
+              AND (locked_until IS NULL OR locked_until <= now())
             RETURNING id
             "#,
         )
@@ -166,7 +169,10 @@ impl PgAppRepo {
             SELECT session_hash, csrf_hash, created_at, last_seen_at, expires_at,
                    totp_stepup_until, revoked_at
             FROM owner_sessions
-            WHERE session_hash = $1 AND revoked_at IS NULL AND expires_at > now()
+            WHERE session_hash = $1
+              AND revoked_at IS NULL
+              AND expires_at > now()
+              AND last_seen_at > now() - interval '4 hours'
             "#,
         )
         .bind(session_hash)
@@ -180,7 +186,10 @@ impl PgAppRepo {
             r#"
             UPDATE owner_sessions
             SET last_seen_at = now()
-            WHERE session_hash = $1 AND revoked_at IS NULL AND expires_at > now()
+            WHERE session_hash = $1
+              AND revoked_at IS NULL
+              AND expires_at > now()
+              AND last_seen_at > now() - interval '4 hours'
             RETURNING session_hash
             "#,
         )

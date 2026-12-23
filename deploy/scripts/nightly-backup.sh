@@ -309,10 +309,14 @@ ERROR_CODE=""
 
 prune_sets() {
     local now_epoch kept_verified=0 pruned=0
-    local latest_target set set_path verified mtime age total_bytes
+    local latest_target latest_set set set_path verified mtime age total_bytes
     local -a sets
     now_epoch="$(date +%s)"
     latest_target="$(readlink -f "$DATA_MIRROR/latest" 2>/dev/null || true)"
+    latest_set=""
+    if [ -n "$latest_target" ]; then
+        latest_set="$(basename "$latest_target")"
+    fi
 
     mapfile -t sets < <(find "$SETS_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r)
 
@@ -338,7 +342,7 @@ prune_sets() {
 
         if [ "$age" -ge "$RETENTION_DAYS" ] || [ "$total_bytes" -gt "$MAX_TOTAL_BYTES" ]; then
             # Never remove the snapshot the latest symlink currently points to.
-            if [ "$(readlink -f "$set_path")" = "$latest_target" ]; then
+            if [ -n "$latest_set" ] && [ "$set" = "$latest_set" ]; then
                 [ "$verified" -eq 1 ] && kept_verified=$(( kept_verified + 1 ))
                 continue
             fi
