@@ -24,18 +24,19 @@ use lagrange_core::domain::{
 use lagrange_core::etf11::{Etf11Panel, Etf11StrategyId, compute_etf11_target};
 use lagrange_core::execution::{
     LiveJournalReconciliation, ManualAccountState, ManualExecutionFill, OrderSheet, PlannedOrder,
-    SignalTargetInput, SignalV2Input, VtsBalanceState, VtsBlockReason, VtsHoldingState,
-    VtsPriceMode, VtsRebalancePlan, VtsRebalanceState, VtsSafetyLimits, plan_live_journal,
-    plan_vts_rebalance, reconcile_live_journal, reject_forbidden_credential_keys,
+    SafetyLimitsPolicy, SignalTargetInput, SignalV2Input, VtsBalanceState, VtsBlockReason,
+    VtsHoldingState, VtsPriceMode, VtsRebalancePlan, VtsRebalanceState, VtsSafetyLimits,
+    plan_live_journal, plan_rebalance, reconcile_live_journal, reject_forbidden_credential_keys,
 };
 use lagrange_core::ledger::{
     AccountProfile, PlannedTarget, SimulationResult, TaxMode, simulate_etf11,
 };
+use lagrange_core::registry::{StrategyStatus, check_single_order_cap_consistency};
 use lagrange_store::db::{
     AuditEventRow, BackupRunRow, CollectorRunRow, DbError, Etf11PublicationRow,
-    LiveJournalEntryRow, OwnerAuthStateRow, OwnerSessionRow, PgAppRepo, StockSignalSnapshotRow,
-    StockUniverseRow, VtsAccountSnapshotRow, VtsControlRow, VtsOrderIntentRow,
-    VtsOrderLegPublicRow,
+    InstrumentCatalogRow, LiveJournalEntryRow, OwnerAuthStateRow, OwnerSessionRow, PgAppRepo,
+    StockSignalSnapshotRow, StockUniverseRow, StrategyRegistryRow, VtsAccountSnapshotRow,
+    VtsControlRow, VtsOrderIntentRow, VtsOrderLegPublicRow,
 };
 use lagrange_store::parquet::{ReadOnlyDataRoot, StoreError};
 use serde::de::DeserializeOwned;
@@ -186,6 +187,12 @@ pub trait ApiStore: Send + Sync {
         limit: i64,
     ) -> Result<Vec<NaiveDate>, DbError>;
     async fn latest_etf11_as_of(&self) -> Result<Option<NaiveDate>, DbError>;
+    async fn list_instrument_catalog(&self) -> Result<Vec<InstrumentCatalogRow>, DbError>;
+    async fn list_strategy_registry(&self) -> Result<Vec<StrategyRegistryRow>, DbError>;
+    async fn get_strategy_registry(
+        &self,
+        strategy_id: &str,
+    ) -> Result<Option<StrategyRegistryRow>, DbError>;
     async fn list_stock_universe(&self) -> Result<Vec<StockUniverseRow>, DbError>;
     async fn register_stock(
         &self,
@@ -236,11 +243,18 @@ pub trait ApiStore: Send + Sync {
         max_daily_orders: Option<i32>,
         max_reference_gap_bps: Option<i32>,
     ) -> Result<VtsControlRow, DbError>;
+    async fn has_active_vts_intent(&self) -> Result<bool, DbError>;
+    async fn update_vts_control_binding(
+        &self,
+        active_strategy_id: &str,
+        allowed_symbols_json: &JsonValue,
+        execution_mode: &str,
+    ) -> Result<VtsControlRow, DbError>;
     async fn get_latest_vts_account_snapshot(
         &self,
     ) -> Result<Option<VtsAccountSnapshotRow>, DbError>;
     #[allow(clippy::too_many_arguments)]
-    async fn insert_vts_order_intent(
+    async fn insert_vts_order_intent_with_metadata(
         &self,
         intent_id: Uuid,
         publication_id: Uuid,
@@ -252,6 +266,9 @@ pub trait ApiStore: Send + Sync {
         price_mode: &str,
         limit_buffer_bps: i32,
         approved_at: DateTime<Utc>,
+        signal_source: &str,
+        approval_mode: &str,
+        allowed_universe_sha256: Option<&str>,
     ) -> Result<VtsOrderIntentRow, DbError>;
     async fn request_vts_intent_cancel(&self, intent_id: Uuid) -> Result<bool, DbError>;
     async fn list_vts_order_intents(&self, limit: i64) -> Result<Vec<VtsOrderIntentRow>, DbError>;
@@ -369,6 +386,21 @@ impl ApiStore for PgAppRepo {
         PgAppRepo::latest_etf11_as_of(self).await
     }
 
+    async fn list_instrument_catalog(&self) -> Result<Vec<InstrumentCatalogRow>, DbError> {
+        PgAppRepo::list_instrument_catalog(self).await
+    }
+
+    async fn list_strategy_registry(&self) -> Result<Vec<StrategyRegistryRow>, DbError> {
+        PgAppRepo::list_strategy_registry(self).await
+    }
+
+    async fn get_strategy_registry(
+        &self,
+        strategy_id: &str,
+    ) -> Result<Option<StrategyRegistryRow>, DbError> {
+        PgAppRepo::get_strategy_registry(self, strategy_id).await
+    }
+
     async fn list_stock_universe(&self) -> Result<Vec<StockUniverseRow>, DbError> {
         PgAppRepo::list_stock_universe(self).await
     }
@@ -469,6 +501,25 @@ impl ApiStore for PgAppRepo {
         .await
     }
 
+    async fn has_active_vts_intent(&self) -> Result<bool, DbError> {
+        PgAppRepo::has_active_vts_intent(self).await
+    }
+
+    async fn update_vts_control_binding(
+        &self,
+        active_strategy_id: &str,
+        allowed_symbols_json: &JsonValue,
+        execution_mode: &str,
+    ) -> Result<VtsControlRow, DbError> {
+        PgAppRepo::update_vts_control_binding(
+            self,
+            active_strategy_id,
+            allowed_symbols_json,
+            execution_mode,
+        )
+        .await
+    }
+
     async fn get_latest_vts_account_snapshot(
         &self,
     ) -> Result<Option<VtsAccountSnapshotRow>, DbError> {
@@ -476,7 +527,7 @@ impl ApiStore for PgAppRepo {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn insert_vts_order_intent(
+    async fn insert_vts_order_intent_with_metadata(
         &self,
         intent_id: Uuid,
         publication_id: Uuid,
@@ -488,8 +539,11 @@ impl ApiStore for PgAppRepo {
         price_mode: &str,
         limit_buffer_bps: i32,
         approved_at: DateTime<Utc>,
+        signal_source: &str,
+        approval_mode: &str,
+        allowed_universe_sha256: Option<&str>,
     ) -> Result<VtsOrderIntentRow, DbError> {
-        PgAppRepo::insert_vts_order_intent(
+        PgAppRepo::insert_vts_order_intent_with_metadata(
             self,
             intent_id,
             publication_id,
@@ -501,6 +555,9 @@ impl ApiStore for PgAppRepo {
             price_mode,
             limit_buffer_bps,
             approved_at,
+            signal_source,
+            approval_mode,
+            allowed_universe_sha256,
         )
         .await
     }
@@ -542,6 +599,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/session", get(session_status))
+        .route("/api/v1/strategies", get(list_strategies))
         .route("/api/v1/etf11/recommendations", get(etf11_recommendations))
         .route("/api/v1/etf11/simulations", post(etf11_simulations))
         .route("/api/v1/stocks", get(list_stocks).post(register_stock))
@@ -852,6 +910,44 @@ async fn session_status(
 }
 
 // ---------------------------------------------------------------------
+// Strategy registry handlers
+// ---------------------------------------------------------------------
+
+async fn list_strategies(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let _ctx = require_session(&state, &headers).await?;
+    let rows = state
+        .store
+        .list_strategy_registry()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let strategies: Vec<JsonValue> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "strategy_id": row.strategy_id,
+                "engine_kind": row.engine_kind,
+                "strategy_family": row.strategy_family,
+                "strategy_version": row.strategy_version,
+                "display_name_ko": row.display_name_ko,
+                "display_name_en": row.display_name_en,
+                "status": row.status,
+                "rebalance_cadence": row.rebalance_cadence,
+                "allowed_universe": row.allowed_universe_json,
+                "allowed_universe_sha256": row.allowed_universe_sha256,
+                "max_active_positions": row.max_active_positions,
+                "max_single_weight_ppm": row.max_single_weight_ppm,
+                "min_recommended_nav_krw": row.min_recommended_nav_krw,
+                "return_basis": row.return_basis,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "strategies": strategies })).into_response())
+}
+
+// ---------------------------------------------------------------------
 // ETF11 handlers
 // ---------------------------------------------------------------------
 
@@ -872,10 +968,20 @@ async fn etf11_recommendations(
         .strategy
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "buy_and_hold".to_owned());
-    let strategy_id: Etf11StrategyId = requested_strategy
-        .parse()
-        .map_err(|_| ApiError::bad_request("INVALID_STRATEGY", "unknown ETF11 strategy"))?;
-    let strategy = strategy_id.as_str().to_owned();
+    let strategy = match state
+        .store
+        .get_strategy_registry(&requested_strategy)
+        .await
+        .map_err(|_| ApiError::internal())?
+    {
+        Some(row) => row.strategy_id,
+        None => {
+            let strategy_id: Etf11StrategyId = requested_strategy
+                .parse()
+                .map_err(|_| ApiError::bad_request("INVALID_STRATEGY", "unknown ETF11 strategy"))?;
+            strategy_id.as_str().to_owned()
+        }
+    };
     let as_of = match query.as_of.as_deref() {
         Some(raw) if !raw.is_empty() => {
             Some(NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
@@ -1696,7 +1802,7 @@ fn publication_to_signal(
     let targets = publication_targets(&publication.targets_json)?;
     let cash_ppm = u32::try_from(publication.cash_weight_ppm).map_err(|_| ApiError::internal())?;
     Ok(SignalV2Input {
-        strategy_config_id: "etf11".to_owned(),
+        strategy_config_id: publication.signal_source.clone(),
         published_run_id: publication.publication_id.to_string(),
         strategy_id: publication.strategy_id.clone(),
         strategy_version: publication.strategy_version.clone(),
@@ -1788,6 +1894,21 @@ fn vts_price_mode(raw: &str) -> Result<VtsPriceMode, ApiError> {
     }
 }
 
+fn parse_allowed_symbols_json(value: &JsonValue) -> Option<BTreeSet<InstrumentId>> {
+    let items = value.as_array()?;
+    let mut allowed = BTreeSet::new();
+    for item in items {
+        let raw = item.as_str()?;
+        let instrument_id = InstrumentId::parse(raw).ok()?;
+        allowed.insert(instrument_id);
+    }
+    if allowed.is_empty() {
+        None
+    } else {
+        Some(allowed)
+    }
+}
+
 async fn compute_vts_preview(
     state: &AppState,
     publication_id: Uuid,
@@ -1806,6 +1927,13 @@ async fn compute_vts_preview(
         .get_vts_control()
         .await
         .map_err(|_| ApiError::internal())?;
+    let Some(allowed_symbols) = parse_allowed_symbols_json(&control.allowed_symbols_json) else {
+        return Ok(VtsPreviewOutcome {
+            publication,
+            control,
+            plan: Err(VtsBlockReason::AllowedSymbolsEmpty),
+        });
+    };
     let snapshot = state
         .store
         .get_latest_vts_account_snapshot()
@@ -1833,10 +1961,12 @@ async fn compute_vts_preview(
         .iter()
         .filter(|intent| intent.execution_date == execution_date && intent.status != "CANCELLED")
         .count();
-    let plan = plan_vts_rebalance(
+    let plan = plan_rebalance(
         &signal,
         &balance,
+        &allowed_symbols,
         &limits,
+        SafetyLimitsPolicy::Vts,
         price_mode,
         limit_buffer_bps,
         existing_daily_orders,
@@ -1958,7 +2088,7 @@ async fn vts_create_intent(
     }
     let intent = state
         .store
-        .insert_vts_order_intent(
+        .insert_vts_order_intent_with_metadata(
             Uuid::new_v4(),
             outcome.publication.publication_id,
             &outcome.publication.strategy_id,
@@ -1969,6 +2099,9 @@ async fn vts_create_intent(
             &outcome.control.price_mode,
             outcome.control.limit_buffer_bps,
             Utc::now(),
+            &outcome.publication.signal_source,
+            "MANUAL_OTP",
+            outcome.publication.allowed_universe_sha256.as_deref(),
         )
         .await
         .map_err(|error| match error {
@@ -2043,6 +2176,12 @@ struct VtsControlPatch {
     #[serde(default, deserialize_with = "double_option")]
     max_reference_gap_bps: Option<Option<i32>>,
     #[serde(default)]
+    active_strategy_id: Option<String>,
+    #[serde(default)]
+    allowed_symbols: Option<Vec<String>>,
+    #[serde(default)]
+    execution_mode: Option<String>,
+    #[serde(default)]
     totp_code: Option<String>,
 }
 
@@ -2069,7 +2208,10 @@ async fn vts_update_control(
         || req.max_daily_orders.is_some()
         || req.max_reference_gap_bps.is_some();
     let disabling_kill_switch = req.kill_switch == Some(false);
-    let sensitive = limits_changed || disabling_kill_switch;
+    let binding_changed_requested = req.active_strategy_id.is_some()
+        || req.allowed_symbols.is_some()
+        || req.execution_mode.is_some();
+    let sensitive = limits_changed || disabling_kill_switch || binding_changed_requested;
     if sensitive && let Err(error) = consume_step_up(&state, req.totp_code.as_deref()).await {
         audit(&state, "VTS", "CONTROL_UPDATE", "DENIED", Some("STEP_UP")).await;
         return Err(error);
@@ -2138,6 +2280,164 @@ async fn vts_update_control(
         return Err(invalid_control());
     }
 
+    if (req.active_strategy_id.is_some() || req.allowed_symbols.is_some())
+        && state
+            .store
+            .has_active_vts_intent()
+            .await
+            .map_err(|_| ApiError::internal())?
+    {
+        return Err(ApiError::conflict(
+            "ACTIVE_INTENT_EXISTS",
+            "an active VTS intent prevents changing strategy or allowed symbols",
+        ));
+    }
+
+    let target_strategy_id = req
+        .active_strategy_id
+        .as_deref()
+        .unwrap_or(&current.active_strategy_id);
+    let target_strategy = state
+        .store
+        .get_strategy_registry(target_strategy_id)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    if req.active_strategy_id.is_some() {
+        let bindable = target_strategy.as_ref().is_some_and(|row| {
+            row.status
+                .parse::<StrategyStatus>()
+                .is_ok_and(StrategyStatus::is_vts_bindable)
+        });
+        if !bindable {
+            return Err(ApiError::bad_request(
+                "STRATEGY_NOT_BINDABLE",
+                "strategy is not eligible for VTS binding",
+            ));
+        }
+    }
+
+    let cap_inputs_touched = req.active_strategy_id.is_some()
+        || req.max_account_nav_krw.is_some()
+        || req.max_single_order_krw.is_some();
+    if cap_inputs_touched
+        && let (Some(strategy), Some(nav_cap), Some(order_cap)) = (
+            target_strategy.as_ref(),
+            max_account_nav_krw,
+            max_single_order_krw,
+        )
+    {
+        let max_single_weight_ppm =
+            u32::try_from(strategy.max_single_weight_ppm).map_err(|_| ApiError::internal())?;
+        if !check_single_order_cap_consistency(nav_cap, max_single_weight_ppm, order_cap) {
+            return Err(ApiError::bad_request(
+                "SINGLE_ORDER_CAP_INCONSISTENT",
+                "max_single_order_krw is too small for the strategy max_single_weight_ppm",
+            ));
+        }
+    }
+
+    let execution_mode = match req.execution_mode.as_deref() {
+        Some("MANUAL_OTP") => "MANUAL_OTP".to_owned(),
+        Some("SCHEDULED_AUTO") => "SCHEDULED_AUTO".to_owned(),
+        Some(_) => return Err(invalid_control()),
+        None => current.execution_mode.clone(),
+    };
+
+    let catalog = state
+        .store
+        .list_instrument_catalog()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let active_catalog: BTreeSet<String> = catalog
+        .into_iter()
+        .filter(|row| row.is_active)
+        .map(|row| row.instrument_id)
+        .collect();
+
+    let next_allowed_symbols_json = if let Some(symbols) = &req.allowed_symbols {
+        if symbols.is_empty() {
+            return Err(invalid_control());
+        }
+        let mut next = BTreeSet::new();
+        for raw in symbols {
+            let instrument = InstrumentId::parse(raw).map_err(|_| invalid_control())?;
+            let canonical = instrument.canonical();
+            if !active_catalog.contains(&canonical) {
+                return Err(invalid_control());
+            }
+            next.insert(canonical);
+        }
+        if let Some(strategy) = target_strategy.as_ref() {
+            let universe = strategy
+                .allowed_universe_json
+                .as_array()
+                .ok_or_else(invalid_control)?;
+            for item in universe {
+                let raw = item.as_str().ok_or_else(invalid_control)?;
+                let canonical = InstrumentId::parse(raw)
+                    .map_err(|_| invalid_control())?
+                    .canonical();
+                if !next.contains(&canonical) {
+                    return Err(invalid_control());
+                }
+            }
+        }
+        let canonical: Vec<String> = next.into_iter().collect();
+        json!(canonical)
+    } else if req.active_strategy_id.is_some() {
+        let strategy = target_strategy.as_ref().ok_or_else(invalid_control)?;
+        let mut next = BTreeSet::new();
+        let universe = strategy
+            .allowed_universe_json
+            .as_array()
+            .ok_or_else(invalid_control)?;
+        for item in universe {
+            let raw = item.as_str().ok_or_else(invalid_control)?;
+            let canonical = InstrumentId::parse(raw)
+                .map_err(|_| invalid_control())?
+                .canonical();
+            next.insert(canonical);
+        }
+        if let Some(snapshot) = state
+            .store
+            .get_latest_vts_account_snapshot()
+            .await
+            .map_err(|_| ApiError::internal())?
+            && let Some(holdings) = snapshot.holdings_json.as_array()
+        {
+            for holding in holdings {
+                let Some(object) = holding.as_object() else {
+                    continue;
+                };
+                let Some(symbol) = object.get("symbol").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let quantity = object.get("quantity").and_then(value_as_u64).unwrap_or(0);
+                if quantity == 0 {
+                    continue;
+                }
+                let Ok(instrument) = InstrumentId::parse_flexible_krx(symbol) else {
+                    continue;
+                };
+                let canonical = instrument.canonical();
+                if active_catalog.contains(&canonical) {
+                    next.insert(canonical);
+                }
+            }
+        }
+        let canonical: Vec<String> = next.into_iter().collect();
+        json!(canonical)
+    } else {
+        current.allowed_symbols_json.clone()
+    };
+    let active_strategy_id = req
+        .active_strategy_id
+        .clone()
+        .unwrap_or_else(|| current.active_strategy_id.clone());
+    let binding_changed = active_strategy_id != current.active_strategy_id
+        || next_allowed_symbols_json != current.allowed_symbols_json
+        || execution_mode != current.execution_mode;
+
     let updated = state
         .store
         .update_vts_control(
@@ -2154,6 +2454,19 @@ async fn vts_update_control(
         )
         .await
         .map_err(|_| ApiError::internal())?;
+    let updated = if binding_changed {
+        state
+            .store
+            .update_vts_control_binding(
+                &active_strategy_id,
+                &next_allowed_symbols_json,
+                &execution_mode,
+            )
+            .await
+            .map_err(|_| ApiError::internal())?
+    } else {
+        updated
+    };
     let action = if req.kill_switch == Some(true) && !sensitive {
         "KILL_SWITCH_ENABLE"
     } else {
@@ -2940,6 +3253,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use lagrange_core::domain::{Secret, StockMembershipState};
+    use lagrange_core::registry::{builtin_instrument_catalog, builtin_strategy_definitions};
     use tempfile::TempDir;
     use tower::ServiceExt;
 
@@ -2958,6 +3272,8 @@ mod tests {
         vts_snapshot: Option<VtsAccountSnapshotRow>,
         vts_intents: Vec<VtsOrderIntentRow>,
         vts_legs: Vec<VtsOrderLegPublicRow>,
+        instrument_catalog: Vec<InstrumentCatalogRow>,
+        strategy_registry: Vec<StrategyRegistryRow>,
         collector_runs: Vec<CollectorRunRow>,
         backup_runs: Vec<BackupRunRow>,
         calendar_date: Option<NaiveDate>,
@@ -2971,6 +3287,51 @@ mod tests {
     impl MockStore {
         fn new(kill_switch: bool) -> Self {
             let now = Utc::now();
+            let instrument_catalog = builtin_instrument_catalog()
+                .into_iter()
+                .map(|spec| InstrumentCatalogRow {
+                    instrument_id: spec.instrument_id.canonical(),
+                    display_name: spec.display_name,
+                    asset_class: spec.asset_class.as_str().to_owned(),
+                    tax_class: spec.tax_class.as_str().to_owned(),
+                    return_basis: spec.return_basis.as_str().to_owned(),
+                    data_source: spec.data_source.as_str().to_owned(),
+                    is_active: spec.is_active,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .collect();
+            let strategy_registry = builtin_strategy_definitions()
+                .into_iter()
+                .map(|definition| {
+                    let allowed_universe: Vec<String> = definition
+                        .allowed_universe
+                        .iter()
+                        .map(InstrumentId::canonical)
+                        .collect();
+                    let allowed_universe_sha256 = definition.allowed_universe_sha256().to_string();
+                    StrategyRegistryRow {
+                        strategy_id: definition.strategy_id,
+                        engine_kind: definition.engine_kind.as_str().to_owned(),
+                        strategy_family: definition.strategy_family.as_str().to_owned(),
+                        strategy_version: definition.strategy_version,
+                        display_name_ko: definition.display_name_ko,
+                        display_name_en: definition.display_name_en,
+                        status: definition.status.as_str().to_owned(),
+                        rebalance_cadence: definition.rebalance_cadence.as_str().to_owned(),
+                        allowed_universe_json: json!(allowed_universe),
+                        allowed_universe_sha256,
+                        max_active_positions: i32::from(definition.max_active_positions),
+                        max_single_weight_ppm: i32::try_from(definition.max_single_weight_ppm)
+                            .expect("max_single_weight_ppm fits in i32"),
+                        min_recommended_nav_krw: definition.min_recommended_nav_krw,
+                        return_basis: definition.return_basis.as_str().to_owned(),
+                        params_json: json!({}),
+                        created_at: now,
+                        updated_at: now,
+                    }
+                })
+                .collect();
             Self {
                 state: Mutex::new(MockState {
                     auth_state: OwnerAuthStateRow {
@@ -3009,6 +3370,8 @@ mod tests {
                     vts_snapshot: None,
                     vts_intents: Vec::new(),
                     vts_legs: Vec::new(),
+                    instrument_catalog,
+                    strategy_registry,
                     collector_runs: Vec::new(),
                     backup_runs: Vec::new(),
                     calendar_date: None,
@@ -3039,6 +3402,10 @@ mod tests {
 
         fn add_publication(&self, publication: Etf11PublicationRow) {
             self.state.lock().unwrap().publications.push(publication);
+        }
+
+        fn add_strategy(&self, strategy: StrategyRegistryRow) {
+            self.state.lock().unwrap().strategy_registry.push(strategy);
         }
 
         fn set_vts_snapshot(&self, snapshot: VtsAccountSnapshotRow) {
@@ -3279,6 +3646,28 @@ mod tests {
             Ok(state.publications.iter().map(|row| row.as_of).max())
         }
 
+        async fn list_instrument_catalog(&self) -> Result<Vec<InstrumentCatalogRow>, DbError> {
+            Ok(self.state.lock().unwrap().instrument_catalog.clone())
+        }
+
+        async fn list_strategy_registry(&self) -> Result<Vec<StrategyRegistryRow>, DbError> {
+            Ok(self.state.lock().unwrap().strategy_registry.clone())
+        }
+
+        async fn get_strategy_registry(
+            &self,
+            strategy_id: &str,
+        ) -> Result<Option<StrategyRegistryRow>, DbError> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .strategy_registry
+                .iter()
+                .find(|row| row.strategy_id == strategy_id)
+                .cloned())
+        }
+
         async fn list_stock_universe(&self) -> Result<Vec<StockUniverseRow>, DbError> {
             Ok(self.state.lock().unwrap().universe.clone())
         }
@@ -3462,6 +3851,31 @@ mod tests {
             Ok(row.clone())
         }
 
+        async fn has_active_vts_intent(&self) -> Result<bool, DbError> {
+            let state = self.state.lock().unwrap();
+            Ok(state.vts_intents.iter().any(|intent| {
+                matches!(
+                    intent.status.as_str(),
+                    "CLAIMED" | "SELLING" | "BUYING" | "UNKNOWN_LOCKED"
+                )
+            }))
+        }
+
+        async fn update_vts_control_binding(
+            &self,
+            active_strategy_id: &str,
+            allowed_symbols_json: &JsonValue,
+            execution_mode: &str,
+        ) -> Result<VtsControlRow, DbError> {
+            let mut state = self.state.lock().unwrap();
+            let row = &mut state.vts_control;
+            row.active_strategy_id = active_strategy_id.to_owned();
+            row.allowed_symbols_json = allowed_symbols_json.clone();
+            row.execution_mode = execution_mode.to_owned();
+            row.updated_at = Utc::now();
+            Ok(row.clone())
+        }
+
         async fn get_latest_vts_account_snapshot(
             &self,
         ) -> Result<Option<VtsAccountSnapshotRow>, DbError> {
@@ -3469,7 +3883,7 @@ mod tests {
         }
 
         #[allow(clippy::too_many_arguments)]
-        async fn insert_vts_order_intent(
+        async fn insert_vts_order_intent_with_metadata(
             &self,
             intent_id: Uuid,
             publication_id: Uuid,
@@ -3481,14 +3895,17 @@ mod tests {
             price_mode: &str,
             limit_buffer_bps: i32,
             approved_at: DateTime<Utc>,
+            signal_source: &str,
+            approval_mode: &str,
+            allowed_universe_sha256: Option<&str>,
         ) -> Result<VtsOrderIntentRow, DbError> {
             let row = VtsOrderIntentRow {
                 intent_id,
                 publication_id,
                 strategy_id: strategy_id.to_owned(),
-                signal_source: "RULE_ENGINE".to_owned(),
-                approval_mode: "MANUAL_OTP".to_owned(),
-                allowed_universe_sha256: None,
+                signal_source: signal_source.to_owned(),
+                approval_mode: approval_mode.to_owned(),
+                allowed_universe_sha256: allowed_universe_sha256.map(str::to_owned),
                 as_of,
                 execution_date,
                 target_snapshot_sha256: target_snapshot_sha256.to_owned(),
@@ -3626,6 +4043,47 @@ mod tests {
         let value = response_json(response).await;
         let csrf = value["csrf_token"].as_str().unwrap().to_owned();
         (format!("{}={token}", auth::SESSION_COOKIE_NAME), csrf)
+    }
+
+    fn reset_totp_step(store: &MockStore) {
+        store
+            .state
+            .lock()
+            .unwrap()
+            .auth_state
+            .last_accepted_totp_step = 0;
+    }
+
+    fn registry_row(
+        strategy_id: &str,
+        status: &str,
+        allowed_universe: &[&str],
+        max_single_weight_ppm: i32,
+    ) -> StrategyRegistryRow {
+        let now = Utc::now();
+        let universe: Vec<String> = allowed_universe
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect();
+        StrategyRegistryRow {
+            strategy_id: strategy_id.to_owned(),
+            engine_kind: "RUST_BUILTIN".to_owned(),
+            strategy_family: "GLOBAL_DAA_ETF".to_owned(),
+            strategy_version: "1.0.0".to_owned(),
+            display_name_ko: "테스트 전략".to_owned(),
+            display_name_en: "Test Strategy".to_owned(),
+            status: status.to_owned(),
+            rebalance_cadence: "MONTHLY_LAST_BDAY".to_owned(),
+            allowed_universe_json: json!(universe),
+            allowed_universe_sha256: format!("sha256:{}", "a".repeat(64)),
+            max_active_positions: 2,
+            max_single_weight_ppm,
+            min_recommended_nav_krw: 1_000_000,
+            return_basis: "PRICE_RETURN_ONLY".to_owned(),
+            params_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        }
     }
 
     fn seed_publication(store: &MockStore) -> Uuid {
@@ -4261,5 +4719,420 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(response_json(response).await["code"], "VTS_DISABLED");
+    }
+
+    #[tokio::test]
+    async fn strategies_lists_registered_metadata() {
+        let store = Arc::new(MockStore::new(false));
+        let (state, _dir) = build_test_state(store);
+        let router = build_router(state);
+        let (cookie, _csrf) = login(&router, current_step()).await;
+
+        let response = router
+            .oneshot(request(
+                "GET",
+                "/api/v1/strategies",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        let strategies = value["strategies"].as_array().unwrap();
+        assert_eq!(strategies.len(), 6);
+        let relative = strategies
+            .iter()
+            .find(|item| item["strategy_id"] == "relative_momentum")
+            .unwrap();
+        assert_eq!(relative["engine_kind"], "RUST_BUILTIN");
+        assert_eq!(relative["strategy_family"], "ETF11_BASELINE");
+        assert_eq!(relative["strategy_version"], "1.0.0");
+        assert_eq!(relative["display_name_ko"], "상대 모멘텀");
+        assert_eq!(relative["display_name_en"], "Relative Momentum");
+        assert_eq!(relative["status"], "VTS_ELIGIBLE");
+        assert_eq!(relative["rebalance_cadence"], "MONTHLY_LAST_BDAY");
+        assert_eq!(relative["max_active_positions"], 3);
+        assert_eq!(relative["max_single_weight_ppm"], 333_300);
+        assert_eq!(relative["min_recommended_nav_krw"], 1_000_000);
+        assert_eq!(relative["return_basis"], "PRICE_RETURN_ONLY");
+        assert_eq!(relative["allowed_universe"].as_array().unwrap().len(), 11);
+        assert!(
+            relative["allowed_universe_sha256"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+    }
+
+    #[tokio::test]
+    async fn vts_control_binding_fields_require_step_up() {
+        let store = Arc::new(MockStore::new(false));
+        let (state, _dir) = build_test_state(store.clone());
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+
+        let payloads = [
+            json!({"active_strategy_id": "relative_momentum"}),
+            json!({"allowed_symbols": KR_ETF_CORE_INSTRUMENTS}),
+            json!({"execution_mode": "SCHEDULED_AUTO"}),
+        ];
+        for payload in payloads {
+            let response = router
+                .clone()
+                .oneshot(request(
+                    "PATCH",
+                    "/api/v1/vts/control",
+                    Some(&cookie),
+                    Some(&csrf),
+                    Some(payload),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response_json(response).await["code"], "STEP_UP_REQUIRED");
+        }
+
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+        let response = router
+            .oneshot(request(
+                "PATCH",
+                "/api/v1/vts/control",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"execution_mode": "SCHEDULED_AUTO", "totp_code": fresh})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["execution_mode"], "SCHEDULED_AUTO");
+        assert_eq!(
+            store.state.lock().unwrap().vts_control.execution_mode,
+            "SCHEDULED_AUTO"
+        );
+    }
+
+    #[tokio::test]
+    async fn vts_control_rejects_non_bindable_strategies() {
+        let store = Arc::new(MockStore::new(false));
+        store.add_strategy(registry_row(
+            "shadow_demo",
+            "SHADOW",
+            &["069500.KRX", "102110.KRX"],
+            333_300,
+        ));
+        store.add_strategy(registry_row(
+            "research_demo",
+            "RESEARCH",
+            &["069500.KRX", "102110.KRX"],
+            333_300,
+        ));
+        let (state, _dir) = build_test_state(store.clone());
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+
+        for strategy_id in ["shadow_demo", "research_demo"] {
+            reset_totp_step(&store);
+            let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+            let response = router
+                .clone()
+                .oneshot(request(
+                    "PATCH",
+                    "/api/v1/vts/control",
+                    Some(&cookie),
+                    Some(&csrf),
+                    Some(json!({"active_strategy_id": strategy_id, "totp_code": fresh})),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response_json(response).await["code"],
+                "STRATEGY_NOT_BINDABLE"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vts_control_rejects_strategy_change_during_active_intent() {
+        let store = Arc::new(MockStore::new(false));
+        {
+            let mut state = store.state.lock().unwrap();
+            state.vts_intents.push(VtsOrderIntentRow {
+                intent_id: Uuid::new_v4(),
+                publication_id: Uuid::new_v4(),
+                strategy_id: "relative_momentum".to_owned(),
+                signal_source: "RULE_ENGINE".to_owned(),
+                approval_mode: "MANUAL_OTP".to_owned(),
+                allowed_universe_sha256: None,
+                as_of: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+                execution_date: NaiveDate::from_ymd_opt(2026, 12, 23).unwrap(),
+                target_snapshot_sha256: format!("sha256:{}", "1".repeat(64)),
+                targets_json: json!([]),
+                price_mode: "prior_close".to_owned(),
+                limit_buffer_bps: 0,
+                status: "CLAIMED".to_owned(),
+                cancel_requested: false,
+                approved_at: Utc::now(),
+                claimed_at: Some(Utc::now()),
+                completed_at: None,
+                error_code: None,
+            });
+        }
+        let (state, _dir) = build_test_state(store);
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+
+        let response = router
+            .oneshot(request(
+                "PATCH",
+                "/api/v1/vts/control",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"active_strategy_id": "dual_momentum", "totp_code": fresh})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response_json(response).await["code"],
+            "ACTIVE_INTENT_EXISTS"
+        );
+    }
+
+    #[tokio::test]
+    async fn vts_control_enforces_single_order_cap_consistency_for_two_stock_strategy() {
+        let store = Arc::new(MockStore::new(false));
+        store.add_strategy(registry_row(
+            "vaa_g4_top2_kr",
+            "VTS_ELIGIBLE",
+            &["102110.KRX", "069500.KRX"],
+            495_000,
+        ));
+        let (state, _dir) = build_test_state(store.clone());
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+        let response = router
+            .clone()
+            .oneshot(request(
+                "PATCH",
+                "/api/v1/vts/control",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "active_strategy_id": "vaa_g4_top2_kr",
+                    "max_account_nav_krw": 1_500_000,
+                    "max_single_order_krw": 500_000,
+                    "totp_code": fresh
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response_json(response).await["code"],
+            "SINGLE_ORDER_CAP_INCONSISTENT"
+        );
+
+        reset_totp_step(&store);
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+        let response = router
+            .oneshot(request(
+                "PATCH",
+                "/api/v1/vts/control",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "active_strategy_id": "vaa_g4_top2_kr",
+                    "max_account_nav_krw": 1_500_000,
+                    "max_single_order_krw": 750_000,
+                    "totp_code": fresh
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["active_strategy_id"], "vaa_g4_top2_kr");
+        assert_eq!(value["max_single_order_krw"], 750_000);
+        assert_eq!(
+            value["allowed_symbols_json"],
+            json!(["069500.KRX", "102110.KRX"])
+        );
+    }
+
+    #[tokio::test]
+    async fn vts_control_strategy_switch_unions_catalogued_held_symbols() {
+        let store = Arc::new(MockStore::new(false));
+        store.add_strategy(registry_row(
+            "narrow_demo",
+            "VTS_ELIGIBLE",
+            &["069500.KRX", "102110.KRX"],
+            495_000,
+        ));
+        store.set_vts_snapshot(VtsAccountSnapshotRow {
+            snapshot_id: Uuid::new_v4(),
+            observed_at: Utc::now(),
+            read_state: "current".to_owned(),
+            net_asset_krw: 10_000_000,
+            deposit_krw: 1_000_000,
+            holdings_json: json!([
+                {"symbol": "195930.KRX", "quantity": 5},
+                {"symbol": "999999.KRX", "quantity": 3}
+            ]),
+            error_code: None,
+        });
+        let (state, _dir) = build_test_state(store.clone());
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+
+        let response = router
+            .oneshot(request(
+                "PATCH",
+                "/api/v1/vts/control",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"active_strategy_id": "narrow_demo", "totp_code": fresh})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(
+            value["allowed_symbols_json"],
+            json!(["069500.KRX", "102110.KRX", "195930.KRX"])
+        );
+    }
+
+    #[tokio::test]
+    async fn vts_control_rejects_uncatalogued_allowed_symbol() {
+        let store = Arc::new(MockStore::new(false));
+        let (state, _dir) = build_test_state(store);
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+
+        let response = router
+            .oneshot(request(
+                "PATCH",
+                "/api/v1/vts/control",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "allowed_symbols": ["069500.KRX", "999999.KRX"],
+                    "totp_code": fresh
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(response).await["code"], "INVALID_CONTROL");
+    }
+
+    #[tokio::test]
+    async fn vts_preview_and_intent_support_custom_registered_strategy() {
+        let store = Arc::new(MockStore::new(false));
+        store.add_strategy(registry_row(
+            "custom_global_demo",
+            "VTS_ELIGIBLE",
+            &["069500.KRX", "102110.KRX"],
+            495_000,
+        ));
+        let publication_id = Uuid::new_v4();
+        let allowed_universe_sha256 = format!("sha256:{}", "c".repeat(64));
+        store.add_publication(Etf11PublicationRow {
+            publication_id,
+            as_of: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+            strategy_id: "custom_global_demo".to_owned(),
+            strategy_version: "1.0.0".to_owned(),
+            cash_weight_ppm: 10_000,
+            targets_json: json!([
+                {
+                    "instrument_id": "069500.KRX",
+                    "target_weight_ppm": 500_000,
+                    "close_krw": 10_000
+                },
+                {
+                    "instrument_id": "102110.KRX",
+                    "target_weight_ppm": 490_000,
+                    "close_krw": 10_000
+                }
+            ]),
+            portfolio_reasons_json: json!([]),
+            data_manifest_sha256: format!("sha256:{}", "d".repeat(64)),
+            target_snapshot_sha256: format!("sha256:{}", "e".repeat(64)),
+            signal_source: "EXTERNAL_SIGNAL".to_owned(),
+            allowed_universe_sha256: Some(allowed_universe_sha256.clone()),
+            is_current: true,
+            published_at: Utc::now(),
+        });
+        store.set_vts_snapshot(VtsAccountSnapshotRow {
+            snapshot_id: Uuid::new_v4(),
+            observed_at: Utc::now(),
+            read_state: "current".to_owned(),
+            net_asset_krw: 10_000_000,
+            deposit_krw: 10_000_000,
+            holdings_json: json!([]),
+            error_code: None,
+        });
+        let (mut state, _dir) = build_test_state(store.clone());
+        state.vts_enabled = true;
+        let router = build_router(state);
+        let step = current_step();
+        let (cookie, csrf) = login(&router, step).await;
+
+        let response = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/vts/preview",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "publication_id": publication_id,
+                    "execution_date": "2026-12-23"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let preview = response_json(response).await;
+        assert_eq!(preview["allowed"], true);
+        assert_eq!(preview["strategy_id"], "custom_global_demo");
+        assert_eq!(preview["legs"].as_array().unwrap().len(), 2);
+
+        let fresh = auth::generate_totp_code(TEST_SECRET, (step + 1) as u64);
+        let response = router
+            .oneshot(request(
+                "POST",
+                "/api/v1/vts/intents",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "publication_id": publication_id,
+                    "execution_date": "2026-12-23",
+                    "totp_code": fresh
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let intent = response_json(response).await;
+        assert_eq!(intent["strategy_id"], "custom_global_demo");
+        assert_eq!(intent["approval_mode"], "MANUAL_OTP");
+        assert_eq!(intent["signal_source"], "EXTERNAL_SIGNAL");
+        assert_eq!(intent["allowed_universe_sha256"], allowed_universe_sha256);
     }
 }

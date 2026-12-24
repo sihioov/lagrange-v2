@@ -7,6 +7,7 @@ import {
   createVtsIntent,
   fetchOpsStatus,
   fetchRecommendation,
+  fetchStrategies,
   fetchStockBars,
   fetchStocks,
   fetchVtsState,
@@ -378,6 +379,86 @@ describe("zod response contracts", () => {
     expect(serialized).not.toContain("1234567890");
     expect(serialized).not.toContain("broker_order_no");
     expect(serialized).not.toContain("broker_branch_no");
+  });
+
+  it("parses the registered strategy list from /api/v1/strategies", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        strategies: [
+          {
+            strategy_id: "relative_momentum",
+            engine_kind: "RUST_BUILTIN",
+            strategy_family: "ETF11_BASELINE",
+            strategy_version: "1.0.0",
+            display_name_ko: "상대 모멘텀",
+            display_name_en: "Relative Momentum",
+            status: "VTS_ELIGIBLE",
+            rebalance_cadence: "MONTHLY_LAST_BDAY",
+            allowed_universe: ["069500.KRX", "102110.KRX"],
+            allowed_universe_sha256: `sha256:${"a".repeat(64)}`,
+            max_active_positions: 3,
+            max_single_weight_ppm: 333_300,
+            min_recommended_nav_krw: 1_000_000,
+            return_basis: "PRICE_RETURN_ONLY",
+          },
+        ],
+      }),
+    );
+
+    const strategies = await fetchStrategies();
+    const { url, init } = lastCall();
+    expect(url).toBe("/api/v1/strategies");
+    expect(init?.method).toBe("GET");
+    expect(strategies).toHaveLength(1);
+    expect(strategies[0]).toMatchObject({
+      strategy_id: "relative_momentum",
+      status: "VTS_ELIGIBLE",
+      rebalance_cadence: "MONTHLY_LAST_BDAY",
+      max_single_weight_ppm: 333_300,
+    });
+    expect(strategies[0]?.allowed_universe).toEqual(["069500.KRX", "102110.KRX"]);
+  });
+
+  it("parses extended VTS control binding and auto-propose fields", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        control: {
+          kill_switch: false,
+          active_strategy_id: "relative_momentum",
+          allowed_symbols_json: ["069500.KRX", "102110.KRX"],
+          execution_mode: "SCHEDULED_AUTO",
+          last_auto_propose_date: "2026-12-23",
+          last_auto_propose_outcome: "BLOCKED_KILL_SWITCH",
+          last_auto_propose_at: "2026-12-23T08:40:00Z",
+          last_auto_propose_notified_at: null,
+        },
+        intents: [
+          {
+            intent_id: "intent-1",
+            strategy_id: "relative_momentum",
+            signal_source: "RULE_ENGINE",
+            approval_mode: "MANUAL_OTP",
+            status: "APPROVED",
+          },
+        ],
+      }),
+    );
+
+    const state = await fetchVtsState();
+    expect(state.control?.active_strategy_id).toBe("relative_momentum");
+    expect(state.control?.allowed_symbols_json).toEqual(["069500.KRX", "102110.KRX"]);
+    expect(state.control?.execution_mode).toBe("SCHEDULED_AUTO");
+    expect(state.control?.last_auto_propose_date).toBe("2026-12-23");
+    expect(state.control?.last_auto_propose_outcome).toBe("BLOCKED_KILL_SWITCH");
+    expect(state.control?.last_auto_propose_at).toBe("2026-12-23T08:40:00Z");
+    expect(state.control?.last_auto_propose_notified_at).toBeNull();
+    expect(state.intents[0]?.approval_mode).toBe("MANUAL_OTP");
+    expect(state.intents[0]?.signal_source).toBe("RULE_ENGINE");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ control: { kill_switch: false } }));
+    const defaults = await fetchVtsState();
+    expect(defaults.control?.allowed_symbols_json).toEqual([]);
+    expect(defaults.control?.execution_mode).toBe("MANUAL_OTP");
   });
 
   it("parses the Stock V2 list payload with latest_snapshot and rows_json", async () => {

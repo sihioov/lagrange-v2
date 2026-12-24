@@ -47,6 +47,64 @@ export const strategyIdSchema = z.enum([
 ]);
 export type StrategyId = z.infer<typeof strategyIdSchema>;
 
+export const strategyEngineKindSchema = z.enum(["RUST_BUILTIN", "EXTERNAL_SIGNAL"]);
+export type StrategyEngineKind = z.infer<typeof strategyEngineKindSchema>;
+
+export const strategyFamilySchema = z.enum([
+  "ETF11_BASELINE",
+  "GLOBAL_DAA_ETF",
+  "FUNDAMENTAL_FACTOR",
+  "AI_SIGNAL",
+]);
+export type StrategyFamily = z.infer<typeof strategyFamilySchema>;
+
+export const strategyStatusSchema = z.enum([
+  "RESEARCH",
+  "SHADOW",
+  "VTS_ELIGIBLE",
+  "LIVE_ELIGIBLE",
+  "DEPRECATED",
+]);
+export type StrategyStatus = z.infer<typeof strategyStatusSchema>;
+
+export const rebalanceCadenceSchema = z.enum([
+  "MONTHLY_LAST_BDAY",
+  "WEEKLY_LAST_BDAY",
+  "DAILY_SIGNAL_CHANGE",
+  "MANUAL_ONLY",
+]);
+export type RebalanceCadence = z.infer<typeof rebalanceCadenceSchema>;
+
+export const returnBasisSchema = z.enum([
+  "PRICE_RETURN_ONLY",
+  "TR_ETF",
+  "UNADJUSTED_SCREENING_ONLY",
+]);
+export type ReturnBasis = z.infer<typeof returnBasisSchema>;
+
+export const strategyDefinitionSchema = z.object({
+  strategy_id: z.string().min(1),
+  engine_kind: strategyEngineKindSchema,
+  strategy_family: strategyFamilySchema,
+  strategy_version: z.string(),
+  display_name_ko: z.string(),
+  display_name_en: z.string(),
+  status: strategyStatusSchema,
+  rebalance_cadence: rebalanceCadenceSchema,
+  allowed_universe: z.array(z.string()).optional().default([]),
+  allowed_universe_sha256: z.string(),
+  max_active_positions: integerValue,
+  max_single_weight_ppm: integerValue,
+  min_recommended_nav_krw: integerValue,
+  return_basis: returnBasisSchema,
+});
+export type StrategyDefinition = z.infer<typeof strategyDefinitionSchema>;
+
+export const strategiesResponseSchema = z.object({
+  strategies: z.array(strategyDefinitionSchema),
+});
+export type StrategiesResponse = z.infer<typeof strategiesResponseSchema>;
+
 export const profileIdSchema = z.enum([
   "isa_15bp_buf200",
   "kr_individual_buf200",
@@ -448,6 +506,9 @@ export type StockBarsResponse = z.infer<typeof stockBarsResponseSchema>;
 export const vtsPriceModeSchema = z.enum(["prior_close", "buffer_limit"]);
 export type VtsPriceMode = z.infer<typeof vtsPriceModeSchema>;
 
+export const vtsExecutionModeSchema = z.enum(["MANUAL_OTP", "SCHEDULED_AUTO"]);
+export type VtsExecutionMode = z.infer<typeof vtsExecutionModeSchema>;
+
 export const vtsControlSchema = z.object({
   kill_switch: z.boolean(),
   account_fingerprint: z.string().nullable().optional(),
@@ -460,6 +521,13 @@ export const vtsControlSchema = z.object({
   max_daily_turnover_bps: integerValue.nullable().optional(),
   max_daily_orders: integerValue.nullable().optional(),
   max_reference_gap_bps: integerValue.nullable().optional(),
+  active_strategy_id: z.string().optional(),
+  allowed_symbols_json: z.array(z.string()).optional().default([]),
+  execution_mode: vtsExecutionModeSchema.optional().default("MANUAL_OTP"),
+  last_auto_propose_date: isoDate.nullable().optional(),
+  last_auto_propose_outcome: z.string().nullable().optional(),
+  last_auto_propose_at: timestamp.nullable().optional(),
+  last_auto_propose_notified_at: timestamp.nullable().optional(),
   updated_at: z.string().optional(),
 });
 export type VtsControl = z.infer<typeof vtsControlSchema>;
@@ -475,6 +543,9 @@ export const vtsControlPatchSchema = z.object({
   max_daily_turnover_bps: z.number().int().min(1).max(100_000).nullable().optional(),
   max_daily_orders: z.number().int().positive().nullable().optional(),
   max_reference_gap_bps: z.number().int().min(1).max(10_000).nullable().optional(),
+  active_strategy_id: z.string().min(1).optional(),
+  allowed_symbols: z.array(z.string()).optional(),
+  execution_mode: vtsExecutionModeSchema.optional(),
   totp_code: z.string().regex(/^\d{6}$/).optional(),
 });
 export type VtsControlPatch = z.infer<typeof vtsControlPatchSchema>;
@@ -556,6 +627,8 @@ export const vtsOrderIntentSchema = z.object({
   intent_id: z.string(),
   publication_id: z.string().optional(),
   strategy_id: z.string().optional(),
+  signal_source: z.string().optional(),
+  approval_mode: z.string().optional(),
   as_of: isoDate.nullable().optional(),
   execution_date: isoDate.nullable().optional(),
   target_snapshot_sha256: z.string().optional(),

@@ -22,7 +22,7 @@ import {
   stockMutationResponseSchema,
   stockRegisterRequestSchema,
   stocksResponseSchema,
-  strategyIdSchema,
+  strategiesResponseSchema,
   vtsCancelResponseSchema,
   vtsControlPatchSchema,
   vtsControlResponseSchema,
@@ -49,7 +49,7 @@ import {
   type StockMutationResponse,
   type StockRegisterRequest,
   type StocksResponse,
-  type StrategyId,
+  type StrategyDefinition,
   type VtsControlPatch,
   type VtsIntentResponse,
   type VtsPreview,
@@ -252,16 +252,23 @@ export async function logout(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// ETF11
+// Strategies and ETF11
 // ---------------------------------------------------------------------------
 
+export async function fetchStrategies(): Promise<StrategyDefinition[]> {
+  const response = await requestJson("/strategies", {
+    schema: strategiesResponseSchema,
+  });
+  return response.strategies;
+}
+
 export async function fetchRecommendation(
-  strategy: StrategyId,
+  strategy: string,
   asOf?: string,
 ): Promise<Etf11Recommendation> {
   return requestJson("/etf11/recommendations", {
     query: {
-      strategy: strategyIdSchema.parse(strategy),
+      strategy,
       as_of: asOf,
     },
     schema: etf11RecommendationResponseSchema,
@@ -425,6 +432,7 @@ export type {
   SimulationResponse,
   StockBarsResponse,
   StocksResponse,
+  StrategyDefinition,
   VtsPreview,
   VtsState,
 };

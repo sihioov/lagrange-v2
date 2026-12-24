@@ -11,12 +11,14 @@ import {
   cancelVtsIntent,
   createVtsIntent,
   fetchRecommendation,
+  fetchStrategies,
   fetchVtsState,
   patchVtsControl,
   previewVts,
 } from "../api/client";
 import type {
   VtsControlPatch,
+  VtsExecutionMode,
   VtsOrderIntent,
   VtsPreview,
   VtsPriceMode,
@@ -79,13 +81,36 @@ function readStateTone(state: string): BadgeTone {
   return "danger";
 }
 
+function autoProposeTone(outcome: string | null | undefined): BadgeTone {
+  if (!outcome) {
+    return "neutral";
+  }
+  if (outcome.startsWith("BLOCKED")) {
+    return "danger";
+  }
+  if (outcome === "PROPOSED") {
+    return "success";
+  }
+  if (outcome.startsWith("SKIPPED")) {
+    return "neutral";
+  }
+  return "neutral";
+}
+
 export function VtsPanel() {
   const { locale } = useLocale();
   const { session } = useAuth();
   const vts = useAsync(() => fetchVtsState(), []);
-  const prefill = useAsync(() => fetchRecommendation("buy_and_hold"), []);
+  const strategies = useAsync(() => fetchStrategies(), []);
+  const activeStrategyForPrefill =
+    vts.data?.control?.active_strategy_id ?? "relative_momentum";
+  const prefill = useAsync(
+    () => fetchRecommendation(activeStrategyForPrefill),
+    [activeStrategyForPrefill],
+  );
 
   const [publicationId, setPublicationId] = useState("");
+  const [publicationIdTouched, setPublicationIdTouched] = useState(false);
   const [executionDate, setExecutionDate] = useState(todayIso);
   const [preview, setPreview] = useState<VtsPreview | null>(null);
   const [previewError, setPreviewError] = useState<unknown>(null);
@@ -97,6 +122,8 @@ export function VtsPanel() {
   const [busyControl, setBusyControl] = useState(false);
   const [cancelBusyId, setCancelBusyId] = useState<string | null>(null);
 
+  const [activeStrategyId, setActiveStrategyId] = useState("relative_momentum");
+  const [executionMode, setExecutionMode] = useState<VtsExecutionMode>("MANUAL_OTP");
   const [priceMode, setPriceMode] = useState<VtsPriceMode>("prior_close");
   const [limitBufferBps, setLimitBufferBps] = useState("0");
   const [minDispersedNav, setMinDispersedNav] = useState("5000000");
@@ -108,11 +135,16 @@ export function VtsPanel() {
   const [maxReferenceGapBps, setMaxReferenceGapBps] = useState("");
 
   useEffect(() => {
+    setPublicationIdTouched(false);
+    setPreview(null);
+  }, [activeStrategyForPrefill]);
+
+  useEffect(() => {
     const id = prefill.data?.publication_id;
-    if (id) {
-      setPublicationId((current) => (current.length > 0 ? current : id));
+    if (id && !publicationIdTouched) {
+      setPublicationId(id);
     }
-  }, [prefill.data]);
+  }, [prefill.data, publicationIdTouched]);
 
   const control = vts.data?.control ?? null;
 
@@ -120,6 +152,8 @@ export function VtsPanel() {
     if (!control) {
       return;
     }
+    setActiveStrategyId(control.active_strategy_id ?? "relative_momentum");
+    setExecutionMode(control.execution_mode ?? "MANUAL_OTP");
     setPriceMode(control.price_mode);
     setLimitBufferBps(String(control.limit_buffer_bps));
     setMinDispersedNav(String(control.min_dispersed_nav_krw));
@@ -136,6 +170,33 @@ export function VtsPanel() {
       control.max_reference_gap_bps != null ? String(control.max_reference_gap_bps) : "",
     );
   }, [control]);
+
+  const allowedSymbols = control?.allowed_symbols_json ?? [];
+  const lastAutoProposeOutcome = control?.last_auto_propose_outcome ?? null;
+  const hasAutoProposeStatus =
+    control?.last_auto_propose_date != null ||
+    lastAutoProposeOutcome != null ||
+    control?.last_auto_propose_at != null;
+
+  const strategyOptions = useMemo(() => {
+    const list = strategies.data ?? [];
+    const bindable = list.filter(
+      (strategy) =>
+        strategy.status === "VTS_ELIGIBLE" || strategy.status === "LIVE_ELIGIBLE",
+    );
+    if (
+      activeStrategyId &&
+      !bindable.some((strategy) => strategy.strategy_id === activeStrategyId)
+    ) {
+      const current = list.find(
+        (strategy) => strategy.strategy_id === activeStrategyId,
+      );
+      if (current) {
+        return [current, ...bindable];
+      }
+    }
+    return bindable;
+  }, [strategies.data, activeStrategyId]);
 
   const runPreview = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
@@ -207,7 +268,7 @@ export function VtsPanel() {
       }
       return parsed;
     };
-    return {
+    const patch: VtsControlPatch = {
       price_mode: priceMode,
       limit_buffer_bps: parseRequired(limitBufferBps, 0, 500),
       min_dispersed_nav_krw: parseRequired(minDispersedNav, 1),
@@ -217,7 +278,12 @@ export function VtsPanel() {
       max_daily_turnover_bps: parseOptional(maxDailyTurnoverBps, 100_000),
       max_daily_orders: parseOptional(maxDailyOrders),
       max_reference_gap_bps: parseOptional(maxReferenceGapBps, 10_000),
+      execution_mode: executionMode,
     };
+    if (control?.active_strategy_id !== activeStrategyId) {
+      patch.active_strategy_id = activeStrategyId;
+    }
+    return patch;
   };
 
   const requestControlSave = () => {
@@ -258,7 +324,7 @@ export function VtsPanel() {
       await patchVtsControl({ ...pendingPatch, totp_code: code });
       setModalKind(null);
       setPendingPatch(null);
-      setNotice(t(locale, "common.saved"));
+      setNotice(t(locale, "vts.bindingSaved"));
       vts.reload();
     }
   };
@@ -403,6 +469,95 @@ export function VtsPanel() {
                   </button>
                 )}
               </div>
+            </div>
+
+            <div className="subsection">
+              <h3>{t(locale, "vts.binding")}</h3>
+              <p className="small muted">{t(locale, "vts.bindingHint")}</p>
+              {strategies.error !== null && (
+                <div className="inline-error" role="alert">
+                  {describeError(locale, strategies.error)}
+                </div>
+              )}
+              <div className="form-grid">
+                <label className="field">
+                  <span>{t(locale, "vts.activeStrategy")}</span>
+                  <select
+                    className="select"
+                    value={activeStrategyId}
+                    disabled={strategies.loading}
+                    onChange={(event) => setActiveStrategyId(event.target.value)}
+                  >
+                    {strategyOptions.map((strategy) => {
+                      const displayName =
+                        locale === "ko"
+                          ? strategy.display_name_ko
+                          : strategy.display_name_en;
+                      return (
+                        <option key={strategy.strategy_id} value={strategy.strategy_id}>
+                          {`${displayName} (${strategy.strategy_id}) · ${strategy.engine_kind} · ${strategy.rebalance_cadence}`}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+                <label className="field">
+                  <span>{t(locale, "vts.executionMode")}</span>
+                  <select
+                    className="select"
+                    value={executionMode}
+                    onChange={(event) =>
+                      setExecutionMode(event.target.value as VtsExecutionMode)
+                    }
+                  >
+                    <option value="MANUAL_OTP">
+                      {t(locale, "vts.executionMode.MANUAL_OTP")}
+                    </option>
+                    <option value="SCHEDULED_AUTO">
+                      {t(locale, "vts.executionMode.SCHEDULED_AUTO")}
+                    </option>
+                  </select>
+                </label>
+              </div>
+              <div className="badge-row">
+                <span className="small muted">{t(locale, "vts.allowedSymbols")}</span>
+                <Badge tone="info">
+                  {t(locale, "vts.allowedSymbolsCount", { count: allowedSymbols.length })}
+                </Badge>
+                {allowedSymbols.map((symbol) => (
+                  <Badge key={symbol} tone="neutral">
+                    {symbol}
+                  </Badge>
+                ))}
+              </div>
+              <p className="small muted">{t(locale, "vts.allowedSymbolsHint")}</p>
+              <h3>{t(locale, "vts.autoProposeStatus")}</h3>
+              {hasAutoProposeStatus ? (
+                <dl className="meta-grid">
+                  <div className="kv-item">
+                    <dt>{t(locale, "vts.autoProposeDate")}</dt>
+                    <dd>{formatDate(control?.last_auto_propose_date)}</dd>
+                  </div>
+                  <div className="kv-item">
+                    <dt>{t(locale, "vts.autoProposeOutcome")}</dt>
+                    <dd>
+                      {lastAutoProposeOutcome ? (
+                        <Badge tone={autoProposeTone(lastAutoProposeOutcome)}>
+                          {lastAutoProposeOutcome}
+                        </Badge>
+                      ) : (
+                        "—"
+                      )}
+                    </dd>
+                  </div>
+                  <div className="kv-item">
+                    <dt>{t(locale, "vts.autoProposeAt")}</dt>
+                    <dd>{formatDateTime(control?.last_auto_propose_at, locale)}</dd>
+                  </div>
+                </dl>
+              ) : (
+                <p className="small muted">{t(locale, "vts.autoProposeNone")}</p>
+              )}
             </div>
 
             <div className="subsection">
@@ -595,6 +750,7 @@ export function VtsPanel() {
                       value={publicationId}
                       onChange={(event) => {
                         setPublicationId(event.target.value);
+                        setPublicationIdTouched(true);
                         setPreview(null);
                       }}
                       placeholder="publication uuid"
@@ -798,6 +954,19 @@ export function VtsPanel() {
                             <Badge tone={statusTone(intent.status)}>{intent.status}</Badge>
                             {intent.cancel_requested && (
                               <Badge tone="warning">{t(locale, "vts.cancelRequested")}</Badge>
+                            )}
+                            {intent.approval_mode && (
+                              <Badge tone="info" title={t(locale, "vts.intentApprovalMode")}>
+                                {intent.approval_mode}
+                              </Badge>
+                            )}
+                            {intent.signal_source && (
+                              <Badge
+                                tone="neutral"
+                                title={t(locale, "vts.intentSignalSource")}
+                              >
+                                {intent.signal_source}
+                              </Badge>
                             )}
                           </div>
                         </div>
