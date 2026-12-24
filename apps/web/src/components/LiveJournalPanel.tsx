@@ -4,6 +4,7 @@ import { ArrowClockwise, CheckCircle, Warning } from "@phosphor-icons/react";
 import {
   fetchJournal,
   fetchRecommendation,
+  fetchStrategies,
   planJournal,
   reconcileJournal,
 } from "../api/client";
@@ -12,7 +13,6 @@ import type {
   ManualFillInput,
   PlannedOrder,
   Reconciliation,
-  StrategyId,
 } from "../api/schemas";
 import {
   describeError,
@@ -25,7 +25,15 @@ import {
   LOT_DRAG_WARNING_THRESHOLD,
 } from "../format";
 import { useAsync } from "../hooks/useAsync";
-import { STRATEGIES, strategyLabel, t } from "../i18n";
+import {
+  FALLBACK_STRATEGY_OPTIONS,
+  type Locale,
+  type StrategyOptionLike,
+  strategyFamilyLabel,
+  strategyLabel,
+  strategyStatusLabel,
+  t,
+} from "../i18n";
 import { useLocale } from "../state";
 import {
   Badge,
@@ -98,11 +106,51 @@ function sortOrders(orders: readonly PlannedOrder[]): PlannedOrder[] {
   });
 }
 
+function JournalStrategyOptions({
+  options,
+  locale,
+}: {
+  options: readonly StrategyOptionLike[];
+  locale: Locale;
+}) {
+  const groups = new Map<string, StrategyOptionLike[]>();
+  for (const option of options) {
+    const family = option.strategy_family ?? "ETF11_BASELINE";
+    const group = groups.get(family);
+    if (group) {
+      group.push(option);
+    } else {
+      groups.set(family, [option]);
+    }
+  }
+  return (
+    <>
+      {[...groups.entries()].map(([family, items]) => (
+        <optgroup key={family} label={strategyFamilyLabel(locale, family)}>
+          {items.map((item) => (
+            <option key={item.strategy_id} value={item.strategy_id}>
+              {strategyLabel(locale, item.strategy_id, item)}
+              {item.status
+                ? ` · ${strategyStatusLabel(locale, item.status)}`
+                : ""}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </>
+  );
+}
+
 export function LiveJournalPanel() {
   const { locale } = useLocale();
   const history = useAsync(() => fetchJournal(), []);
+  const strategies = useAsync(() => fetchStrategies(), []);
+  const strategyOptions =
+    strategies.data && strategies.data.length > 0
+      ? strategies.data
+      : FALLBACK_STRATEGY_OPTIONS;
 
-  const [strategy, setStrategy] = useState<StrategyId>("buy_and_hold");
+  const [strategy, setStrategy] = useState("buy_and_hold");
   const recommendation = useAsync(() => fetchRecommendation(strategy), [strategy]);
 
   const [publicationId, setPublicationId] = useState("");
@@ -314,18 +362,17 @@ export function LiveJournalPanel() {
                 className="select"
                 value={strategy}
                 onChange={(event) => {
-                  const next = STRATEGIES.find((item) => item === event.target.value);
+                  const next = event.target.value;
                   if (next) {
                     setStrategy(next);
                   }
                 }}
                 disabled={planLoading}
               >
-                {STRATEGIES.map((item) => (
-                  <option key={item} value={item}>
-                    {strategyLabel(locale, item)}
-                  </option>
-                ))}
+                <JournalStrategyOptions
+                  options={strategyOptions}
+                  locale={locale}
+                />
               </select>
             </label>
             <label className="field">

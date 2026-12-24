@@ -23,6 +23,8 @@ import {
   stockRegisterRequestSchema,
   stocksResponseSchema,
   strategiesResponseSchema,
+  strategyCompareRequestSchema,
+  strategyCompareResponseSchema,
   vtsCancelResponseSchema,
   vtsControlPatchSchema,
   vtsControlResponseSchema,
@@ -49,6 +51,8 @@ import {
   type StockMutationResponse,
   type StockRegisterRequest,
   type StocksResponse,
+  type StrategyCompareRequest,
+  type StrategyCompareResponse,
   type StrategyDefinition,
   type VtsControlPatch,
   type VtsIntentResponse,
@@ -285,6 +289,16 @@ export async function runSimulation(
   });
 }
 
+export async function compareStrategies(
+  request: StrategyCompareRequest,
+): Promise<StrategyCompareResponse> {
+  return requestJson("/strategies/compare", {
+    method: "POST",
+    body: strategyCompareRequestSchema.parse(request),
+    schema: strategyCompareResponseSchema,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Stock V2
 // ---------------------------------------------------------------------------
@@ -432,6 +446,8 @@ export type {
   SimulationResponse,
   StockBarsResponse,
   StocksResponse,
+  StrategyCompareRequest,
+  StrategyCompareResponse,
   StrategyDefinition,
   VtsPreview,
   VtsState,

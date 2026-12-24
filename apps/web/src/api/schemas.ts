@@ -37,14 +37,10 @@ const optionalMetric = decimal
   .optional()
   .transform((value) => value ?? 0);
 
-export const strategyIdSchema = z.enum([
-  "buy_and_hold",
-  "inverse_volatility",
-  "trend_following",
-  "relative_momentum",
-  "dual_momentum",
-  "equal_weight",
-]);
+export const registeredStrategyIdSchema = z
+  .string()
+  .regex(/^[a-z][a-z0-9_]{1,63}$/, "Expected a registered strategy id");
+export const strategyIdSchema = registeredStrategyIdSchema;
 export type StrategyId = z.infer<typeof strategyIdSchema>;
 
 export const strategyEngineKindSchema = z.enum(["RUST_BUILTIN", "EXTERNAL_SIGNAL"]);
@@ -312,6 +308,105 @@ export const simulationResponseSchema = z.object({
   rebalances: z.array(simulationRebalanceSchema).optional().default([]),
 });
 export type SimulationResponse = z.infer<typeof simulationResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// Strategy comparison (walk-forward + 1M seed sensitivity)
+// ---------------------------------------------------------------------------
+
+export const strategyCompareRequestSchema = z.object({
+  strategy_ids: z.array(registeredStrategyIdSchema).max(12).optional(),
+  profile_id: profileIdSchema,
+  initial_capital_krw: z.number().int().positive().optional(),
+  start_date: isoDate.optional(),
+  end_date: isoDate.optional(),
+  include_walk_forward: z.boolean().optional(),
+});
+export type StrategyCompareRequest = z.infer<typeof strategyCompareRequestSchema>;
+
+export const skippedStrategySchema = z.object({
+  strategy_id: registeredStrategyIdSchema,
+  reason: z.string().min(1),
+});
+export type SkippedStrategy = z.infer<typeof skippedStrategySchema>;
+
+export const strategyFullPeriodMetricsSchema = z.object({
+  cagr: decimal,
+  sharpe: decimal,
+  excess_sharpe: decimal.nullable(),
+  max_drawdown: decimal,
+  calmar: decimal.nullable(),
+  turnover: decimal,
+  total_costs: decimal,
+  total_tax_paid: decimal,
+  mean_lot_quantization_l1_drag: decimal,
+  max_lot_quantization_l1_drag: decimal,
+  halted_sell_rebalance_count: integerValue,
+  unfilled_buy_order_count: integerValue,
+  accounting_conservation_error: decimal,
+});
+export type StrategyFullPeriodMetrics = z.infer<
+  typeof strategyFullPeriodMetricsSchema
+>;
+
+export const seedOneMillionSensitivitySchema = z.object({
+  mean_lot_quantization_l1_drag: decimal,
+  max_lot_quantization_l1_drag: decimal,
+  lot_drag_warning: z.boolean(),
+  cap_500k_compatible: z.boolean(),
+  cap_750k_compatible: z.boolean(),
+});
+export type SeedOneMillionSensitivity = z.infer<
+  typeof seedOneMillionSensitivitySchema
+>;
+
+export const walkForwardFoldSchema = z.object({
+  fold_index: integerValue,
+  test_start_date: isoDate,
+  test_end_date: isoDate,
+  cagr: decimal,
+  excess_sharpe: decimal.nullable(),
+  max_drawdown: decimal,
+  turnover: decimal,
+  total_tax_paid: decimal,
+  mean_lot_quantization_l1_drag: decimal,
+});
+export type WalkForwardFold = z.infer<typeof walkForwardFoldSchema>;
+
+export const walkForwardSummarySchema = z.object({
+  total_folds: integerValue,
+  positive_excess_sharpe_folds: integerValue,
+  median_fold_cagr: decimal.nullable(),
+  worst_fold_mdd: decimal.nullable(),
+  folds: z.array(walkForwardFoldSchema),
+});
+export type WalkForwardSummary = z.infer<typeof walkForwardSummarySchema>;
+
+export const strategyComparisonRowSchema = z.object({
+  strategy_id: registeredStrategyIdSchema,
+  strategy_family: strategyFamilySchema,
+  status: strategyStatusSchema,
+  max_active_positions: integerValue,
+  max_single_weight_ppm: integerValue,
+  full_period: strategyFullPeriodMetricsSchema,
+  seed_1m: seedOneMillionSensitivitySchema,
+  walk_forward: walkForwardSummarySchema.nullable(),
+});
+export type StrategyComparisonRow = z.infer<
+  typeof strategyComparisonRowSchema
+>;
+
+export const strategyCompareResponseSchema = z.object({
+  common_start_date: isoDate,
+  common_end_date: isoDate,
+  benchmark_instrument: z.string().min(1),
+  profile_id: profileIdSchema,
+  initial_capital_krw: integerValue,
+  skipped_strategies: z.array(skippedStrategySchema).default([]),
+  rows: z.array(strategyComparisonRowSchema),
+});
+export type StrategyCompareResponse = z.infer<
+  typeof strategyCompareResponseSchema
+>;
 
 // ---------------------------------------------------------------------------
 // Stock V2

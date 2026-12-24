@@ -1443,6 +1443,69 @@ select {
 }
 
 /* ------------------------------------------------------------------ */
+/* Strategy compare                                                    */
+/* ------------------------------------------------------------------ */
+
+.compare-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+  margin: 10px 0;
+}
+
+.compare-group {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px 12px;
+  margin: 0;
+}
+
+.compare-group legend {
+  padding: 0 6px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.compare-checkbox-grid {
+  display: grid;
+  gap: 8px;
+}
+
+.compare-checkbox {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.compare-folds {
+  padding: 10px 4px;
+}
+
+.compare-folds h4 {
+  margin-bottom: 8px;
+}
+
+.compare-expand-row td {
+  background: var(--panel-2);
+}
+
+.sort-button {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+
+.sort-button:hover {
+  color: var(--accent-strong);
+}
+
+/* ------------------------------------------------------------------ */
 /* Responsive                                                         */
 /* ------------------------------------------------------------------ */
 

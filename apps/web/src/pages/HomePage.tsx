@@ -4,6 +4,7 @@ import { Warning } from "@phosphor-icons/react";
 import {
   fetchOpsStatus,
   fetchRecommendation,
+  fetchStrategies,
   fetchVtsState,
   runSimulation as runSimulationApi,
 } from "../api/client";
@@ -12,10 +13,10 @@ import type {
   ProfileId,
   SimulationRequest,
   SimulationResponse,
-  StrategyId,
 } from "../api/schemas";
 import { EquityCurveChart } from "../components/EquityCurveChart";
 import { FreshnessStrip } from "../components/FreshnessStrip";
+import { StrategyComparePanel } from "../components/StrategyComparePanel";
 import {
   Badge,
   EmptyState,
@@ -37,18 +38,57 @@ import {
 } from "../format";
 import { useAsync } from "../hooks/useAsync";
 import {
+  FALLBACK_STRATEGY_OPTIONS,
   PROFILES,
-  STRATEGIES,
+  type Locale,
+  type StrategyOptionLike,
   profileLabel,
   reasonCodeText,
   reasonText,
   strategyDescription,
+  strategyFamilyLabel,
   strategyLabel,
+  strategyStatusLabel,
   t,
 } from "../i18n";
 import { useLocale } from "../state";
 
-type HomeTab = "recommendations" | "simulations";
+type HomeTab = "recommendations" | "simulations" | "compare";
+
+function StrategySelectOptions({
+  options,
+  locale,
+}: {
+  options: readonly StrategyOptionLike[];
+  locale: Locale;
+}) {
+  const groups = new Map<string, StrategyOptionLike[]>();
+  for (const option of options) {
+    const family = option.strategy_family ?? "ETF11_BASELINE";
+    const group = groups.get(family);
+    if (group) {
+      group.push(option);
+    } else {
+      groups.set(family, [option]);
+    }
+  }
+  return (
+    <>
+      {[...groups.entries()].map(([family, items]) => (
+        <optgroup key={family} label={strategyFamilyLabel(locale, family)}>
+          {items.map((item) => (
+            <option key={item.strategy_id} value={item.strategy_id}>
+              {strategyLabel(locale, item.strategy_id, item)}
+              {item.status
+                ? ` · ${strategyStatusLabel(locale, item.status)}`
+                : ""}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </>
+  );
+}
 
 function TargetReasons({
   target,
@@ -82,12 +122,20 @@ function TargetReasons({
 
 export function HomePage() {
   const { locale } = useLocale();
-  const [strategy, setStrategy] = useState<StrategyId>("buy_and_hold");
+  const [strategy, setStrategy] = useState("buy_and_hold");
   const [tab, setTab] = useState<HomeTab>("recommendations");
   const [asOf, setAsOf] = useState("");
 
   const ops = useAsync(() => fetchOpsStatus(), []);
   const vtsState = useAsync(() => fetchVtsState(), []);
+  const strategies = useAsync(() => fetchStrategies(), []);
+  const strategyOptions =
+    strategies.data && strategies.data.length > 0
+      ? strategies.data
+      : FALLBACK_STRATEGY_OPTIONS;
+  const selectedStrategy = strategyOptions.find(
+    (item) => item.strategy_id === strategy,
+  );
   const recommendation = useAsync(
     () => fetchRecommendation(strategy, asOf || undefined),
     [strategy, asOf],
@@ -103,7 +151,7 @@ export function HomePage() {
   const [simLoading, setSimLoading] = useState(false);
   const [simAttempted, setSimAttempted] = useState(false);
 
-  const handleStrategyChange = (next: StrategyId) => {
+  const handleStrategyChange = (next: string) => {
     setStrategy(next);
     setAsOf("");
     setSimulation(null);
@@ -215,22 +263,35 @@ export function HomePage() {
               className="select"
               value={strategy}
               onChange={(event) => {
-                const next = STRATEGIES.find((item) => item === event.target.value);
+                const next = event.target.value;
                 if (next) {
                   handleStrategyChange(next);
                 }
               }}
             >
-              {STRATEGIES.map((item) => (
-                <option key={item} value={item}>
-                  {strategyLabel(locale, item)}
-                </option>
-              ))}
+              <StrategySelectOptions options={strategyOptions} locale={locale} />
             </select>
           </label>
           <div className="strategy-meta">
-            <p className="strategy-description">{strategyDescription(locale, strategy)}</p>
-            <Badge tone="accent">{t(locale, "home.priceOnlyBadge")}</Badge>
+            <p className="strategy-description">
+              {strategyDescription(locale, strategy)}
+            </p>
+            <div className="badge-row">
+              {selectedStrategy?.strategy_family && (
+                <Badge tone="neutral">
+                  {strategyFamilyLabel(
+                    locale,
+                    selectedStrategy.strategy_family,
+                  )}
+                </Badge>
+              )}
+              {selectedStrategy?.status && (
+                <Badge tone="accent">
+                  {strategyStatusLabel(locale, selectedStrategy.status)}
+                </Badge>
+              )}
+              <Badge tone="accent">{t(locale, "home.priceOnlyBadge")}</Badge>
+            </div>
           </div>
         </div>
       </Panel>
@@ -243,6 +304,7 @@ export function HomePage() {
           items={[
             { id: "recommendations", label: t(locale, "home.tab.recommendations") },
             { id: "simulations", label: t(locale, "home.tab.simulations") },
+            { id: "compare", label: t(locale, "home.tab.compare") },
           ]}
         />
       </div>
@@ -392,17 +454,16 @@ export function HomePage() {
                   className="select"
                   value={strategy}
                   onChange={(event) => {
-                    const next = STRATEGIES.find((item) => item === event.target.value);
+                    const next = event.target.value;
                     if (next) {
                       handleStrategyChange(next);
                     }
                   }}
                 >
-                  {STRATEGIES.map((item) => (
-                    <option key={item} value={item}>
-                      {strategyLabel(locale, item)}
-                    </option>
-                  ))}
+                  <StrategySelectOptions
+                    options={strategyOptions}
+                    locale={locale}
+                  />
                 </select>
               </label>
               <label className="field">
@@ -620,6 +681,10 @@ export function HomePage() {
             </div>
           )}
         </div>
+      )}
+
+      {tab === "compare" && (
+        <StrategyComparePanel strategies={strategies.data ?? []} />
       )}
     </div>
   );
