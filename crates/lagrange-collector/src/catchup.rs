@@ -13,7 +13,10 @@ use lagrange_core::domain::{
 use lagrange_core::etf11::{
     Etf11Error, Etf11Panel, Etf11StrategyId, Etf11TargetSnapshot, Reason, compute_etf11_target,
 };
-use lagrange_core::registry::{RegistryError, StrategyPanel, compute_builtin_strategy_target};
+use lagrange_core::registry::{
+    RegistryError, StrategyEngineKind, StrategyPanel, compute_builtin_strategy_target,
+    parse_allowed_symbols_json,
+};
 use lagrange_core::stock_v2::{StockV2AdmittedInput, StockV2Error, StockV2SignalSnapshot};
 use lagrange_store::db::{
     DbError, NewEtf11Publication, PgAppRepo, StockUniverseRow, StrategyRegistryRow,
@@ -391,9 +394,7 @@ pub fn compute_registered_publications_from_root(
     }
     let mut universe = BTreeSet::new();
     for row in strategies {
-        for instrument in
-            crate::external_signal::parse_allowed_universe_json(&row.allowed_universe_json)?
-        {
+        for instrument in parse_allowed_symbols_json(&row.allowed_universe_json)? {
             universe.insert(instrument);
         }
     }
@@ -593,26 +594,19 @@ async fn run_etf11_phase<T: HttpTransport>(
     summary: &mut CatchUpSummary,
 ) -> Result<(), CatchupError> {
     let registry = repo.list_strategy_registry().await?;
-    let collectible: Vec<StrategyRegistryRow> = registry
-        .into_iter()
-        .filter(|row| {
-            matches!(
-                row.status.as_str(),
-                "SHADOW" | "VTS_ELIGIBLE" | "LIVE_ELIGIBLE"
-            )
-        })
-        .collect();
-    let active: Vec<StrategyRegistryRow> = collectible
-        .iter()
-        .filter(|row| row.engine_kind == "RUST_BUILTIN")
-        .cloned()
-        .collect();
+    let mut active: Vec<StrategyRegistryRow> = Vec::new();
+    for row in registry {
+        let definition = row.to_definition()?;
+        if definition.engine_kind == StrategyEngineKind::RustBuiltin
+            && definition.status.is_collectible()
+        {
+            active.push(row);
+        }
+    }
 
     let mut universe = BTreeSet::new();
-    for row in &collectible {
-        for instrument in
-            crate::external_signal::parse_allowed_universe_json(&row.allowed_universe_json)?
-        {
+    for row in &active {
+        for instrument in parse_allowed_symbols_json(&row.allowed_universe_json)? {
             universe.insert(instrument);
         }
     }

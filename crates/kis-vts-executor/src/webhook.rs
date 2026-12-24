@@ -1,7 +1,5 @@
 //! Non-identifying Discord/Slack webhook notifications for the VTS executor.
 
-#![allow(dead_code)]
-
 use std::fmt;
 use std::time::Duration;
 
@@ -195,6 +193,7 @@ impl WebhookTransport for NoopWebhookTransport {
 }
 
 /// Production webhook transport: 5 second timeout, no redirects, no proxy.
+#[derive(Clone)]
 pub struct ReqwestWebhookTransport {
     client: reqwest::Client,
 }
@@ -229,16 +228,13 @@ impl WebhookTransport for ReqwestWebhookTransport {
     }
 }
 
+#[derive(Clone)]
 pub struct WebhookNotifier<W: WebhookTransport> {
     url: Option<Secret<String>>,
     transport: W,
 }
 
 impl<W: WebhookTransport> WebhookNotifier<W> {
-    pub fn new(url: Option<Secret<String>>, transport: W) -> Self {
-        Self { url, transport }
-    }
-
     pub fn disabled(transport: W) -> Self {
         Self {
             url: None,

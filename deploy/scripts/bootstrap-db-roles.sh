@@ -126,13 +126,24 @@ SQL
 has_base="$(compose_psql postgres -At -c "SELECT to_regclass('public.owner_auth_state') IS NOT NULL")"
 has_migrations="$(compose_psql postgres -At -c "SELECT to_regclass('public.schema_migrations') IS NOT NULL")"
 
-if [ "$has_base" = "t" ] && [ "$has_migrations" != "t" ]; then
+if [ "$has_base" = "t" ]; then
     # Upgrading an existing production 0001_init database: adopt the base
-    # schema before applying any later migrations.
-    ensure_schema_migrations
-    compose_psql migrator -c \
-        "INSERT INTO schema_migrations (version) VALUES ('0001_init') ON CONFLICT (version) DO NOTHING;"
-    printf 'Recorded existing base schema as 0001_init\n'
+    # schema atomically before applying any later migrations.
+    base_recorded="f"
+    if [ "$has_migrations" = "t" ]; then
+        base_recorded="$(compose_psql postgres -At -c \
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0001_init')")"
+    fi
+    if [ "$base_recorded" != "t" ]; then
+        compose_psql migrator --single-transaction -f - <<'SQL'
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO schema_migrations (version) VALUES ('0001_init') ON CONFLICT (version) DO NOTHING;
+SQL
+        printf 'Recorded existing base schema as 0001_init\n'
+    fi
 fi
 
 ensure_schema_migrations
@@ -148,10 +159,13 @@ for migration_file in "${MIGRATION_FILES[@]}"; do
         continue
     fi
 
+    # Apply the migration DDL and its schema_migrations record in ONE
+    # transaction so a partial migration can never be marked applied.
     # Local Unix-socket connections in the official postgres image use trust
     # auth, so migrator connects without putting a password in argv.
-    compose_psql migrator -f - < "$migration_file"
-    compose_psql migrator -c \
-        "INSERT INTO schema_migrations (version) VALUES ($version_lit) ON CONFLICT (version) DO NOTHING;"
+    {
+        cat "$migration_file"
+        printf '\nINSERT INTO schema_migrations (version) VALUES (%s) ON CONFLICT (version) DO NOTHING;\n' "$version_lit"
+    } | compose_psql migrator --single-transaction -f -
     printf 'Applied %s as migrator\n' "$migration_name"
 done

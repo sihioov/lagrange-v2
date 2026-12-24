@@ -6,9 +6,14 @@
 //! `migrations/0001_init.sql`, including the column-level VTS boundary.
 
 use std::collections::BTreeSet;
+use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use lagrange_core::domain::StockMembershipState;
+use lagrange_core::registry::{
+    RebalanceCadence, RegistryError, ReturnBasis, StrategyDefinition, StrategyEngineKind,
+    StrategyFamily, StrategyStatus, parse_allowed_symbols_json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sqlx::Row;
@@ -44,6 +49,8 @@ pub enum DbError {
     },
     #[error("active stock universe limit reached: {max_active}")]
     UniverseLimitReached { max_active: i64 },
+    #[error("active VTS intent prevents this control update")]
+    ActiveVtsIntentExists,
 }
 
 /// Applies `0001_init.sql` as the `migrator` role on a fresh database.
@@ -61,21 +68,42 @@ pub async fn apply_strategy_platform_migration(pool: &PgPool) -> Result<(), DbEr
 }
 
 /// Applies both migrations sequentially on a fresh database. Safe to re-run
-/// when the base schema or platform migration is already present.
+/// when the base schema or platform migration is already present. Each
+/// migration and its `schema_migrations` record commit in one transaction.
 pub async fn apply_all_migrations(pool: &PgPool) -> Result<(), DbError> {
-    let base_initialized: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.owner_auth_state') IS NOT NULL")
-            .fetch_one(pool)
-            .await?;
-    if !base_initialized {
-        apply_init_schema(pool).await?;
-    }
-    let platform_initialized: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.strategy_registry') IS NOT NULL")
-            .fetch_one(pool)
-            .await?;
-    if !platform_initialized {
-        apply_strategy_platform_migration(pool).await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    for (version, migration_sql) in [
+        ("0001_init", INIT_SCHEMA_SQL),
+        ("0002_strategy_platform", STRATEGY_PLATFORM_SCHEMA_SQL),
+    ] {
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)",
+        )
+        .bind(version)
+        .fetch_one(pool)
+        .await?;
+        if applied {
+            continue;
+        }
+        let mut tx = pool.begin().await?;
+        sqlx::raw_sql(migration_sql).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING",
+        )
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -1175,22 +1203,35 @@ impl PgAppRepo {
         map_vts_control(&row)
     }
 
-    /// Updates only the `vts_control` columns granted to the `app` role.
-    /// `id` and `account_fingerprint` remain `vts_executor`-owned.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn update_vts_control(
+    /// Atomically updates every `vts_control` column granted to `app`.
+    /// Row-locks `vts_control` first so an optional active-intent check and
+    /// the control update commit together, coordinating with executor claims.
+    pub async fn update_vts_control_atomic(
         &self,
-        kill_switch: bool,
-        price_mode: &str,
-        limit_buffer_bps: i32,
-        min_dispersed_nav_krw: i64,
-        max_concentrated_positions: i32,
-        max_account_nav_krw: Option<i64>,
-        max_single_order_krw: Option<i64>,
-        max_daily_turnover_bps: Option<i32>,
-        max_daily_orders: Option<i32>,
-        max_reference_gap_bps: Option<i32>,
+        update: &VtsControlUpdate,
+        require_no_active_intent: bool,
     ) -> Result<VtsControlRow, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT id FROM vts_control WHERE id = 1 FOR UPDATE")
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(DbError::NotFound)?;
+        if require_no_active_intent {
+            let active: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM vts_order_intents
+                    WHERE status IN ('CLAIMED', 'SELLING', 'BUYING', 'UNKNOWN_LOCKED')
+                )
+                "#,
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if active {
+                return Err(DbError::ActiveVtsIntentExists);
+            }
+        }
         let row = sqlx::query(
             r#"
             UPDATE vts_control
@@ -1204,6 +1245,9 @@ impl PgAppRepo {
                 max_daily_turnover_bps = $8,
                 max_daily_orders = $9,
                 max_reference_gap_bps = $10,
+                active_strategy_id = $11,
+                allowed_symbols_json = $12,
+                execution_mode = $13,
                 updated_at = now()
             WHERE id = 1
             RETURNING id, kill_switch, account_fingerprint, price_mode, limit_buffer_bps,
@@ -1215,54 +1259,25 @@ impl PgAppRepo {
                       last_auto_propose_at, last_auto_propose_notified_at, updated_at
             "#,
         )
-        .bind(kill_switch)
-        .bind(price_mode)
-        .bind(limit_buffer_bps)
-        .bind(min_dispersed_nav_krw)
-        .bind(max_concentrated_positions)
-        .bind(max_account_nav_krw)
-        .bind(max_single_order_krw)
-        .bind(max_daily_turnover_bps)
-        .bind(max_daily_orders)
-        .bind(max_reference_gap_bps)
-        .fetch_optional(&self.pool)
+        .bind(update.kill_switch)
+        .bind(&update.price_mode)
+        .bind(update.limit_buffer_bps)
+        .bind(update.min_dispersed_nav_krw)
+        .bind(update.max_concentrated_positions)
+        .bind(update.max_account_nav_krw)
+        .bind(update.max_single_order_krw)
+        .bind(update.max_daily_turnover_bps)
+        .bind(update.max_daily_orders)
+        .bind(update.max_reference_gap_bps)
+        .bind(&update.active_strategy_id)
+        .bind(&update.allowed_symbols_json)
+        .bind(&update.execution_mode)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(DbError::NotFound)?;
-        map_vts_control(&row)
-    }
-
-    /// Binds the active strategy, independent symbol whitelist, and execution
-    /// mode columns granted to `app` on `vts_control`.
-    pub async fn update_vts_control_binding(
-        &self,
-        active_strategy_id: &str,
-        allowed_symbols_json: &JsonValue,
-        execution_mode: &str,
-    ) -> Result<VtsControlRow, DbError> {
-        let row = sqlx::query(
-            r#"
-            UPDATE vts_control
-            SET active_strategy_id = $1,
-                allowed_symbols_json = $2,
-                execution_mode = $3,
-                updated_at = now()
-            WHERE id = 1
-            RETURNING id, kill_switch, account_fingerprint, price_mode, limit_buffer_bps,
-                      min_dispersed_nav_krw, max_concentrated_positions,
-                      max_account_nav_krw, max_single_order_krw,
-                      max_daily_turnover_bps, max_daily_orders, max_reference_gap_bps,
-                      active_strategy_id, allowed_symbols_json, execution_mode,
-                      last_auto_propose_date, last_auto_propose_outcome,
-                      last_auto_propose_at, last_auto_propose_notified_at, updated_at
-            "#,
-        )
-        .bind(active_strategy_id)
-        .bind(allowed_symbols_json)
-        .bind(execution_mode)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(DbError::NotFound)?;
-        map_vts_control(&row)
+        let control = map_vts_control(&row)?;
+        tx.commit().await?;
+        Ok(control)
     }
 
     /// Records the latest `auto-propose` outcome columns granted to `app`.
@@ -1349,60 +1364,12 @@ impl PgAppRepo {
         row.as_ref().map(map_vts_account_snapshot).transpose()
     }
 
-    /// Inserts a `vts_order_intents` row using the default metadata
-    /// (`RULE_ENGINE`, `MANUAL_OTP`, no allowed-universe hash).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_vts_order_intent(
-        &self,
-        intent_id: Uuid,
-        publication_id: Uuid,
-        strategy_id: &str,
-        as_of: NaiveDate,
-        execution_date: NaiveDate,
-        target_snapshot_sha256: &str,
-        targets_json: &JsonValue,
-        price_mode: &str,
-        limit_buffer_bps: i32,
-        approved_at: DateTime<Utc>,
-    ) -> Result<VtsOrderIntentRow, DbError> {
-        self.insert_vts_order_intent_with_metadata(
-            intent_id,
-            publication_id,
-            strategy_id,
-            as_of,
-            execution_date,
-            target_snapshot_sha256,
-            targets_json,
-            price_mode,
-            limit_buffer_bps,
-            approved_at,
-            "RULE_ENGINE",
-            "MANUAL_OTP",
-            None,
-        )
-        .await
-    }
-
-    /// Inserts `vts_order_intents` columns granted to `app`, including signal
-    /// source, approval mode, and optional allowed-universe hash.
+    /// Inserts `vts_order_intents` columns granted to `app`.
     /// `status` and `cancel_requested` rely on their DB defaults
     /// (`APPROVED`, `FALSE`).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_vts_order_intent_with_metadata(
+    pub async fn insert_vts_order_intent(
         &self,
-        intent_id: Uuid,
-        publication_id: Uuid,
-        strategy_id: &str,
-        as_of: NaiveDate,
-        execution_date: NaiveDate,
-        target_snapshot_sha256: &str,
-        targets_json: &JsonValue,
-        price_mode: &str,
-        limit_buffer_bps: i32,
-        approved_at: DateTime<Utc>,
-        signal_source: &str,
-        approval_mode: &str,
-        allowed_universe_sha256: Option<&str>,
+        intent: &NewVtsOrderIntent,
     ) -> Result<VtsOrderIntentRow, DbError> {
         let row = sqlx::query(
             r#"
@@ -1419,19 +1386,19 @@ impl PgAppRepo {
                       error_code
             "#,
         )
-        .bind(intent_id)
-        .bind(publication_id)
-        .bind(strategy_id)
-        .bind(as_of)
-        .bind(execution_date)
-        .bind(target_snapshot_sha256)
-        .bind(targets_json)
-        .bind(price_mode)
-        .bind(limit_buffer_bps)
-        .bind(approved_at)
-        .bind(signal_source)
-        .bind(approval_mode)
-        .bind(allowed_universe_sha256)
+        .bind(intent.intent_id)
+        .bind(intent.publication_id)
+        .bind(&intent.strategy_id)
+        .bind(intent.as_of)
+        .bind(intent.execution_date)
+        .bind(&intent.target_snapshot_sha256)
+        .bind(&intent.targets_json)
+        .bind(&intent.price_mode)
+        .bind(intent.limit_buffer_bps)
+        .bind(intent.approved_at)
+        .bind(&intent.signal_source)
+        .bind(&intent.approval_mode)
+        .bind(intent.allowed_universe_sha256.as_deref())
         .fetch_one(&self.pool)
         .await?;
         map_vts_order_intent(&row)
@@ -1636,6 +1603,40 @@ pub struct StrategyRegistryRow {
     pub updated_at: DateTime<Utc>,
 }
 
+impl StrategyRegistryRow {
+    pub fn to_definition(&self) -> Result<StrategyDefinition, RegistryError> {
+        let engine_kind = StrategyEngineKind::from_str(&self.engine_kind)?;
+        let strategy_family = StrategyFamily::from_str(&self.strategy_family)?;
+        let status = StrategyStatus::from_str(&self.status)?;
+        let rebalance_cadence = RebalanceCadence::from_str(&self.rebalance_cadence)?;
+        let return_basis = ReturnBasis::from_str(&self.return_basis)?;
+        let max_active_positions = u16::try_from(self.max_active_positions).map_err(|_| {
+            RegistryError::InvalidValue("max_active_positions is out of range".to_owned())
+        })?;
+        let max_single_weight_ppm = u32::try_from(self.max_single_weight_ppm).map_err(|_| {
+            RegistryError::InvalidValue("max_single_weight_ppm is out of range".to_owned())
+        })?;
+        let allowed_universe = parse_allowed_symbols_json(&self.allowed_universe_json)?
+            .into_iter()
+            .collect();
+        Ok(StrategyDefinition {
+            strategy_id: self.strategy_id.clone(),
+            engine_kind,
+            strategy_family,
+            strategy_version: self.strategy_version.clone(),
+            display_name_ko: self.display_name_ko.clone(),
+            display_name_en: self.display_name_en.clone(),
+            status,
+            rebalance_cadence,
+            allowed_universe,
+            max_active_positions,
+            max_single_weight_ppm,
+            min_recommended_nav_krw: self.min_recommended_nav_krw,
+            return_basis,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewStrategyRegistryRow {
     pub strategy_id: String,
@@ -1718,6 +1719,41 @@ pub struct VtsControlRow {
     pub last_auto_propose_at: Option<DateTime<Utc>>,
     pub last_auto_propose_notified_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// All `vts_control` columns granted to the `app` role.
+#[derive(Debug, Clone)]
+pub struct VtsControlUpdate {
+    pub kill_switch: bool,
+    pub price_mode: String,
+    pub limit_buffer_bps: i32,
+    pub min_dispersed_nav_krw: i64,
+    pub max_concentrated_positions: i32,
+    pub max_account_nav_krw: Option<i64>,
+    pub max_single_order_krw: Option<i64>,
+    pub max_daily_turnover_bps: Option<i32>,
+    pub max_daily_orders: Option<i32>,
+    pub max_reference_gap_bps: Option<i32>,
+    pub active_strategy_id: String,
+    pub allowed_symbols_json: JsonValue,
+    pub execution_mode: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewVtsOrderIntent {
+    pub intent_id: Uuid,
+    pub publication_id: Uuid,
+    pub strategy_id: String,
+    pub as_of: NaiveDate,
+    pub execution_date: NaiveDate,
+    pub target_snapshot_sha256: String,
+    pub targets_json: JsonValue,
+    pub price_mode: String,
+    pub limit_buffer_bps: i32,
+    pub approved_at: DateTime<Utc>,
+    pub signal_source: String,
+    pub approval_mode: String,
+    pub allowed_universe_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2182,6 +2218,10 @@ mod tests {
                 "missing schema statement: {required}"
             );
         }
+        assert!(
+            !normalized.contains("INSERT INTO schema_migrations"),
+            "0002_strategy_platform.sql must not self-record migration versions"
+        );
     }
 
     #[test]

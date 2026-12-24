@@ -1160,6 +1160,8 @@ pub enum VtsBlockReason {
     DailyOrderCountCapExceeded,
     InvalidPrice,
     InvalidSignal,
+    StrategyMismatch,
+    ExecutionModeMismatch,
 }
 
 impl VtsBlockReason {
@@ -1179,6 +1181,8 @@ impl VtsBlockReason {
             Self::DailyOrderCountCapExceeded => "daily_order_count_cap_exceeded",
             Self::InvalidPrice => "invalid_price",
             Self::InvalidSignal => "invalid_signal",
+            Self::StrategyMismatch => "strategy_mismatch",
+            Self::ExecutionModeMismatch => "execution_mode_mismatch",
         }
     }
 }

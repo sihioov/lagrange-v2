@@ -17,7 +17,7 @@ use crate::etf11::{
     ETF11_STRATEGY_VERSION, Etf11Error, Etf11Panel, Etf11StrategyId, Etf11TargetItem,
     Etf11TargetSnapshot, Reason, ReasonCode, compute_etf11_target,
 };
-use crate::execution::reject_forbidden_credential_keys;
+use crate::execution::{SignalTargetInput, reject_forbidden_credential_keys};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RegistryError {
@@ -801,8 +801,8 @@ pub fn compute_builtin_strategy_target(
     StrategyRegistry::builtin().compute_target(strategy_id, panel, as_of)
 }
 
-fn parse_reason_code(code: &str) -> ReasonCode {
-    match code {
+fn parse_reason_code(code: &str) -> Result<ReasonCode, RegistryError> {
+    let parsed = match code {
         "SELECTED_TOP_N" => ReasonCode::SelectedTopN,
         "NOT_SELECTED_BEYOND_TOP_N" => ReasonCode::NotSelectedBeyondTopN,
         "EXCLUDED_MANDATORY_FACTOR_NULL" => ReasonCode::ExcludedMandatoryFactorNull,
@@ -817,8 +817,13 @@ fn parse_reason_code(code: &str) -> ReasonCode {
         "DEFENSIVE_CASH_SELECTED" => ReasonCode::DefensiveCashSelected,
         "INVERSE_VOL_WEIGHTED" => ReasonCode::InverseVolWeighted,
         "NOT_SELECTED_BY_STRATEGY" => ReasonCode::NotSelectedByStrategy,
-        _ => ReasonCode::NotSelectedByStrategy,
-    }
+        _ => {
+            return Err(RegistryError::InvalidExternalSignal(format!(
+                "unknown reason code: {code}"
+            )));
+        }
+    };
+    Ok(parsed)
 }
 
 fn parse_param_value(value: &Value, field: &str) -> Result<String, RegistryError> {
@@ -836,7 +841,7 @@ fn parse_param_value(value: &Value, field: &str) -> Result<String, RegistryError
 fn parse_reason(value: &Value, field: &str) -> Result<Reason, RegistryError> {
     match value {
         Value::String(code) => Ok(Reason {
-            code: parse_reason_code(code),
+            code: parse_reason_code(code)?,
             params: BTreeMap::new(),
             text_ko: code.clone(),
             text_en: code.clone(),
@@ -883,7 +888,7 @@ fn parse_reason(value: &Value, field: &str) -> Result<Reason, RegistryError> {
                 }
             };
             Ok(Reason {
-                code: parse_reason_code(code_text),
+                code: parse_reason_code(code_text)?,
                 params,
                 text_ko,
                 text_en,
@@ -984,6 +989,126 @@ fn parse_signal_source(
     }
 }
 
+pub fn parse_allowed_symbols_json(value: &Value) -> Result<BTreeSet<InstrumentId>, RegistryError> {
+    let items = value.as_array().ok_or_else(|| {
+        RegistryError::InvalidValue("allowed_symbols_json must be an array".to_owned())
+    })?;
+    if items.is_empty() {
+        return Err(RegistryError::InvalidValue(
+            "allowed_symbols_json must not be empty".to_owned(),
+        ));
+    }
+    let mut symbols = BTreeSet::new();
+    for item in items {
+        let text = item.as_str().ok_or_else(|| {
+            RegistryError::InvalidValue("allowed_symbols_json entries must be strings".to_owned())
+        })?;
+        symbols.insert(InstrumentId::parse(text)?);
+    }
+    Ok(symbols)
+}
+
+pub fn parse_targets_json(value: &Value) -> Result<Vec<SignalTargetInput>, RegistryError> {
+    let items = match value {
+        Value::Array(items) => items.as_slice(),
+        Value::Object(object) => object
+            .get("targets")
+            .or_else(|| object.get("items"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or_else(|| RegistryError::InvalidValue("targets must be an array".to_owned()))?,
+        _ => {
+            return Err(RegistryError::InvalidValue(
+                "targets must be an array".to_owned(),
+            ));
+        }
+    };
+    if items.is_empty() {
+        return Err(RegistryError::InvalidValue(
+            "targets must not be empty".to_owned(),
+        ));
+    }
+    let mut targets = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let object = item.as_object().ok_or_else(|| {
+            RegistryError::InvalidValue(format!("targets[{index}] must be an object"))
+        })?;
+        let symbol = object
+            .get("instrument_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RegistryError::InvalidValue(format!(
+                    "targets[{index}].instrument_id must be a string"
+                ))
+            })?;
+        let instrument_id = InstrumentId::parse(symbol)?;
+        let weight_value = object
+            .get("target_weight_ppm")
+            .or_else(|| object.get("weight_ppm"))
+            .ok_or_else(|| {
+                RegistryError::InvalidValue(format!(
+                    "targets[{index}] requires target_weight_ppm or weight_ppm"
+                ))
+            })?;
+        let weight_ppm = match weight_value {
+            Value::Number(number) => number
+                .as_u64()
+                .and_then(|raw| u32::try_from(raw).ok())
+                .ok_or_else(|| {
+                    RegistryError::InvalidValue(format!(
+                        "targets[{index}].weight_ppm must be a non-negative integer"
+                    ))
+                })?,
+            Value::String(text) => text.trim().parse::<u32>().map_err(|_| {
+                RegistryError::InvalidValue(format!(
+                    "targets[{index}].weight_ppm must be a non-negative integer"
+                ))
+            })?,
+            _ => {
+                return Err(RegistryError::InvalidValue(format!(
+                    "targets[{index}].weight_ppm must be a non-negative integer"
+                )));
+            }
+        };
+        if weight_ppm > WEIGHT_SCALE_PPM {
+            return Err(RegistryError::InvalidValue(format!(
+                "targets[{index}].weight_ppm exceeds 1000000"
+            )));
+        }
+        let close_value = object.get("close_krw").ok_or_else(|| {
+            RegistryError::InvalidValue(format!("targets[{index}].close_krw is required"))
+        })?;
+        let close_krw = match close_value {
+            Value::Number(number) => number.as_i64().ok_or_else(|| {
+                RegistryError::InvalidValue(format!(
+                    "targets[{index}].close_krw must be an integer"
+                ))
+            })?,
+            Value::String(text) => text.trim().parse::<i64>().map_err(|_| {
+                RegistryError::InvalidValue(format!(
+                    "targets[{index}].close_krw must be an integer"
+                ))
+            })?,
+            _ => {
+                return Err(RegistryError::InvalidValue(format!(
+                    "targets[{index}].close_krw must be an integer"
+                )));
+            }
+        };
+        if !(1..=1_000_000_000).contains(&close_krw) || !(close_krw < 2_000 || close_krw % 5 == 0) {
+            return Err(RegistryError::InvalidValue(format!(
+                "targets[{index}].close_krw violates KRX tick rules"
+            )));
+        }
+        targets.push(SignalTargetInput {
+            instrument_id,
+            weight_ppm,
+            close_krw,
+        });
+    }
+    Ok(targets)
+}
+
 pub fn validate_external_signal_json(
     raw: &Value,
     def: &StrategyDefinition,
@@ -1021,6 +1146,12 @@ pub fn validate_external_signal_json(
             )
         })?
         .to_owned();
+    if strategy_version != def.strategy_version {
+        return Err(RegistryError::InvalidExternalSignal(format!(
+            "strategy_version {strategy_version} does not match definition {}",
+            def.strategy_version
+        )));
+    }
     let as_of = object
         .get("as_of")
         .and_then(Value::as_str)
@@ -1054,6 +1185,7 @@ pub fn validate_external_signal_json(
     let mut items = Vec::with_capacity(targets.len());
     let mut seen = BTreeSet::new();
     let mut weight_sum: u64 = 0;
+    let mut active_target_count: usize = 0;
     for (index, target) in targets.iter().enumerate() {
         let target_object = target.as_object().ok_or_else(|| {
             RegistryError::InvalidExternalSignal(format!("targets[{index}] must be an object"))
@@ -1097,6 +1229,14 @@ pub fn validate_external_signal_json(
                 "targets[{index}].weight_ppm exceeds 1000000"
             )));
         }
+        if weight_ppm > def.max_single_weight_ppm {
+            return Err(RegistryError::InvalidExternalSignal(format!(
+                "targets[{index}].weight_ppm exceeds strategy max_single_weight_ppm"
+            )));
+        }
+        if weight_ppm > 0 {
+            active_target_count += 1;
+        }
         weight_sum = weight_sum
             .checked_add(u64::from(weight_ppm))
             .ok_or_else(|| {
@@ -1137,6 +1277,12 @@ pub fn validate_external_signal_json(
             close_krw,
             reasons,
         });
+    }
+    if active_target_count > usize::from(def.max_active_positions) {
+        return Err(RegistryError::InvalidExternalSignal(format!(
+            "active target count {active_target_count} exceeds max_active_positions {}",
+            def.max_active_positions
+        )));
     }
     if weight_sum + u64::from(cash_ppm) != u64::from(WEIGHT_SCALE_PPM) {
         return Err(RegistryError::InvalidExternalSignal(format!(
@@ -1209,7 +1355,6 @@ pub fn check_single_order_cap_consistency(
 #[allow(clippy::too_many_arguments)]
 pub fn is_rebalance_due(
     cadence: RebalanceCadence,
-    _prev_open_date: Option<TradingDate>,
     as_of: TradingDate,
     execution_date: TradingDate,
     prev_target_snapshot_sha256: Option<&str>,
@@ -1217,14 +1362,11 @@ pub fn is_rebalance_due(
     holdings_all_cash: bool,
     has_nonzero_targets: bool,
 ) -> bool {
-    if cadence == RebalanceCadence::ManualOnly || execution_date <= as_of {
+    if execution_date <= as_of {
         return false;
     }
-    if holdings_all_cash && has_nonzero_targets {
-        return true;
-    }
-    match cadence {
-        RebalanceCadence::ManualOnly => false,
+    let cadence_due = match cadence {
+        RebalanceCadence::ManualOnly => return false,
         RebalanceCadence::MonthlyLastBday => {
             let as_of_date = as_of.as_naive();
             let execution = execution_date.as_naive();
@@ -1236,7 +1378,11 @@ pub fn is_rebalance_due(
         RebalanceCadence::DailySignalChange => {
             prev_target_snapshot_sha256 != Some(current_target_snapshot_sha256)
         }
+    };
+    if holdings_all_cash && has_nonzero_targets {
+        return true;
     }
+    cadence_due
 }
 
 #[cfg(test)]
@@ -1272,7 +1418,7 @@ mod tests {
             rebalance_cadence: RebalanceCadence::MonthlyLastBday,
             allowed_universe: vec![instrument("069500.KRX"), instrument("360750.KRX")],
             max_active_positions: 2,
-            max_single_weight_ppm: 495_000,
+            max_single_weight_ppm: 600_000,
             min_recommended_nav_krw: 1_000_000,
             return_basis: ReturnBasis::PriceReturnOnly,
         }
@@ -1706,6 +1852,76 @@ mod tests {
         let mut wrong_strategy = happy_external_signal();
         wrong_strategy["strategy_id"] = Value::String("other".to_owned());
         assert!(validate_external_signal_json(&wrong_strategy, &def).is_err());
+
+        let mut wrong_version = happy_external_signal();
+        wrong_version["strategy_version"] = Value::String("1.0.0".to_owned());
+        assert!(matches!(
+            validate_external_signal_json(&wrong_version, &def),
+            Err(RegistryError::InvalidExternalSignal(_))
+        ));
+
+        let mut unknown_reason = happy_external_signal();
+        unknown_reason["portfolio_reasons"] = json!([{
+            "code": "UNKNOWN_REASON_CODE",
+            "params": {},
+            "text_ko": "알 수 없음",
+            "text_en": "Unknown"
+        }]);
+        assert!(matches!(
+            validate_external_signal_json(&unknown_reason, &def),
+            Err(RegistryError::InvalidExternalSignal(_))
+        ));
+
+        let mut above_single_cap = happy_external_signal();
+        above_single_cap["targets"][0]["target_weight_ppm"] = json!(700_000);
+        above_single_cap["cash_ppm"] = json!(0);
+        assert!(matches!(
+            validate_external_signal_json(&above_single_cap, &def),
+            Err(RegistryError::InvalidExternalSignal(_))
+        ));
+
+        let mut too_many_active = def.clone();
+        too_many_active.max_active_positions = 1;
+        assert!(matches!(
+            validate_external_signal_json(&happy_external_signal(), &too_many_active),
+            Err(RegistryError::InvalidExternalSignal(_))
+        ));
+    }
+
+    #[test]
+    fn parse_allowed_symbols_and_targets_json_enforce_canonical_contract() {
+        let symbols = parse_allowed_symbols_json(&json!(["069500.KRX", "102110.KRX"])).unwrap();
+        assert_eq!(symbols.len(), 2);
+        assert!(parse_allowed_symbols_json(&json!([])).is_err());
+        assert!(parse_allowed_symbols_json(&json!(["069500"])).is_err());
+
+        let targets = parse_targets_json(&json!({
+            "targets": [{
+                "instrument_id": "069500.KRX",
+                "target_weight_ppm": 1_000_000,
+                "close_krw": 10_000
+            }]
+        }))
+        .unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].weight_ppm, 1_000_000);
+        assert!(parse_targets_json(&json!([])).is_err());
+        assert!(
+            parse_targets_json(&json!([{
+                "instrument_id": "069500.KRX",
+                "target_weight_ppm": 1_000_001,
+                "close_krw": 10_000
+            }]))
+            .is_err()
+        );
+        assert!(
+            parse_targets_json(&json!([{
+                "instrument_id": "069500.KRX",
+                "target_weight_ppm": 1_000_000,
+                "close_krw": 2_003
+            }]))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1733,7 +1949,6 @@ mod tests {
 
         assert!(!is_rebalance_due(
             RebalanceCadence::MonthlyLastBday,
-            None,
             as_of,
             as_of,
             None,
@@ -1743,7 +1958,6 @@ mod tests {
         ));
         assert!(!is_rebalance_due(
             RebalanceCadence::ManualOnly,
-            None,
             as_of,
             next_month,
             None,
@@ -1760,7 +1974,6 @@ mod tests {
             assert!(
                 is_rebalance_due(
                     cadence,
-                    Some(same_month_as_of),
                     same_month_as_of,
                     same_month,
                     Some("sha256:current"),
@@ -1773,7 +1986,6 @@ mod tests {
             assert!(
                 !is_rebalance_due(
                     cadence,
-                    Some(same_month_as_of),
                     same_month_as_of,
                     same_month,
                     Some("sha256:current"),
@@ -1787,7 +1999,6 @@ mod tests {
 
         assert!(is_rebalance_due(
             RebalanceCadence::MonthlyLastBday,
-            Some(as_of),
             as_of,
             next_month,
             Some("sha256:prev"),
@@ -1797,7 +2008,6 @@ mod tests {
         ));
         assert!(!is_rebalance_due(
             RebalanceCadence::MonthlyLastBday,
-            Some(same_month_as_of),
             same_month_as_of,
             same_month,
             Some("sha256:prev"),
@@ -1807,7 +2017,6 @@ mod tests {
         ));
         assert!(is_rebalance_due(
             RebalanceCadence::MonthlyLastBday,
-            None,
             date("2025-12-31"),
             date("2026-01-02"),
             Some("sha256:prev"),
@@ -1818,7 +2027,6 @@ mod tests {
 
         assert!(is_rebalance_due(
             RebalanceCadence::WeeklyLastBday,
-            Some(as_of),
             date("2026-01-02"),
             date("2026-01-05"),
             Some("sha256:prev"),
@@ -1828,7 +2036,6 @@ mod tests {
         ));
         assert!(!is_rebalance_due(
             RebalanceCadence::WeeklyLastBday,
-            Some(as_of),
             date("2026-01-05"),
             same_week_later,
             Some("sha256:prev"),
@@ -1839,7 +2046,6 @@ mod tests {
 
         assert!(is_rebalance_due(
             RebalanceCadence::DailySignalChange,
-            Some(as_of),
             as_of,
             next_month,
             None,
@@ -1849,7 +2055,6 @@ mod tests {
         ));
         assert!(is_rebalance_due(
             RebalanceCadence::DailySignalChange,
-            Some(as_of),
             as_of,
             next_month,
             Some("sha256:prev"),
@@ -1859,7 +2064,6 @@ mod tests {
         ));
         assert!(!is_rebalance_due(
             RebalanceCadence::DailySignalChange,
-            Some(as_of),
             as_of,
             next_month,
             Some("sha256:current"),

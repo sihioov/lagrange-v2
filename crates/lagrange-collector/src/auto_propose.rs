@@ -1,26 +1,22 @@
 //! Fail-closed scheduled `auto-propose --target vts` 7-gate scheduler.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use lagrange_core::domain::{InstrumentId, TradingDate, UtcTimestamp};
 use lagrange_core::execution::{
-    SafetyLimitsPolicy, SignalTargetInput, SignalV2Input, VtsBalanceState, VtsHoldingState,
-    VtsPriceMode, VtsSafetyLimits, plan_rebalance,
+    SafetyLimitsPolicy, SignalV2Input, VtsBalanceState, VtsHoldingState, VtsPriceMode,
+    VtsSafetyLimits, plan_rebalance,
 };
-use lagrange_core::registry::{StrategyStatus, is_rebalance_due};
+use lagrange_core::registry::{is_rebalance_due, parse_allowed_symbols_json, parse_targets_json};
 use lagrange_store::db::{
-    AuditEventRow, DbError, Etf11PublicationRow, PgAppRepo, StrategyRegistryRow,
+    AuditEventRow, DbError, Etf11PublicationRow, NewVtsOrderIntent, PgAppRepo, StrategyRegistryRow,
     VtsAccountSnapshotRow, VtsControlRow, VtsOrderIntentRow,
 };
 use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
-
-use crate::external_signal::strategy_definition_from_registry_row;
 
 pub const DEFAULT_KILL_FILE: &str = "/run/vts-kill/executor.kill";
 pub const SCHEDULED_AUTO: &str = "SCHEDULED_AUTO";
@@ -101,22 +97,9 @@ pub trait AutoProposeStore: Send + Sync {
         limit: i64,
     ) -> Result<Vec<Etf11PublicationRow>, DbError>;
 
-    #[allow(clippy::too_many_arguments)]
-    async fn insert_vts_order_intent_with_metadata(
+    async fn insert_vts_order_intent(
         &self,
-        intent_id: Uuid,
-        publication_id: Uuid,
-        strategy_id: &str,
-        as_of: NaiveDate,
-        execution_date: NaiveDate,
-        target_snapshot_sha256: &str,
-        targets_json: &Value,
-        price_mode: &str,
-        limit_buffer_bps: i32,
-        approved_at: DateTime<Utc>,
-        signal_source: &str,
-        approval_mode: &str,
-        allowed_universe_sha256: Option<&str>,
+        intent: &NewVtsOrderIntent,
     ) -> Result<VtsOrderIntentRow, DbError>;
 
     async fn record_vts_auto_propose_outcome(
@@ -192,40 +175,11 @@ impl AutoProposeStore for PgAppRepo {
         PgAppRepo::list_recent_strategy_publications(self, strategy_id, limit).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn insert_vts_order_intent_with_metadata(
+    async fn insert_vts_order_intent(
         &self,
-        intent_id: Uuid,
-        publication_id: Uuid,
-        strategy_id: &str,
-        as_of: NaiveDate,
-        execution_date: NaiveDate,
-        target_snapshot_sha256: &str,
-        targets_json: &Value,
-        price_mode: &str,
-        limit_buffer_bps: i32,
-        approved_at: DateTime<Utc>,
-        signal_source: &str,
-        approval_mode: &str,
-        allowed_universe_sha256: Option<&str>,
+        intent: &NewVtsOrderIntent,
     ) -> Result<VtsOrderIntentRow, DbError> {
-        PgAppRepo::insert_vts_order_intent_with_metadata(
-            self,
-            intent_id,
-            publication_id,
-            strategy_id,
-            as_of,
-            execution_date,
-            target_snapshot_sha256,
-            targets_json,
-            price_mode,
-            limit_buffer_bps,
-            approved_at,
-            signal_source,
-            approval_mode,
-            allowed_universe_sha256,
-        )
-        .await
+        PgAppRepo::insert_vts_order_intent(self, intent).await
     }
 
     async fn record_vts_auto_propose_outcome(
@@ -285,15 +239,12 @@ async fn run_vts_auto_propose<S: AutoProposeStore>(
     else {
         return record_outcome(store, today, now_utc, "BLOCKED_STRATEGY_INELIGIBLE", None).await;
     };
-    let Ok(status) = StrategyStatus::from_str(&strategy_row.status) else {
+    let Ok(definition) = strategy_row.to_definition() else {
         return record_outcome(store, today, now_utc, "BLOCKED_STRATEGY_INELIGIBLE", None).await;
     };
-    if !status.is_vts_bindable() {
+    if !definition.status.is_vts_bindable() {
         return record_outcome(store, today, now_utc, "BLOCKED_STRATEGY_INELIGIBLE", None).await;
     }
-    let Ok(definition) = strategy_definition_from_registry_row(&strategy_row) else {
-        return record_outcome(store, today, now_utc, "BLOCKED_STRATEGY_INELIGIBLE", None).await;
-    };
 
     // Gate 4: trading calendar checks.
     match store.is_open_trading_date(today).await? {
@@ -316,13 +267,23 @@ async fn run_vts_auto_propose<S: AutoProposeStore>(
     else {
         return record_outcome(store, today, now_utc, "BLOCKED_STALE_PUBLICATION", None).await;
     };
-    if publication.as_of != prev_open {
+    if publication.as_of != prev_open
+        || publication.strategy_version != strategy_row.strategy_version
+        || publication.allowed_universe_sha256.as_deref()
+            != Some(strategy_row.allowed_universe_sha256.as_str())
+    {
         return record_outcome(store, today, now_utc, "BLOCKED_STALE_PUBLICATION", None).await;
     }
 
-    // Gate 6: no active intents and no non-cancelled intent for today (idempotent).
+    // Gate 6: no active intents and no non-cancelled intent or PROPOSED record
+    // for today (idempotent).
     if store.has_active_vts_intent().await? {
         return record_outcome(store, today, now_utc, "BLOCKED_ACTIVE_INTENT", None).await;
+    }
+    if control.last_auto_propose_date == Some(today)
+        && control.last_auto_propose_outcome.as_deref() == Some("PROPOSED")
+    {
+        return record_outcome(store, today, now_utc, "SKIPPED_ALREADY_PROPOSED", None).await;
     }
     if store.has_non_cancelled_vts_intent_for_date(today).await? {
         return record_outcome(store, today, now_utc, "SKIPPED_ALREADY_PROPOSED", None).await;
@@ -343,7 +304,7 @@ async fn run_vts_auto_propose<S: AutoProposeStore>(
     }
 
     // Gate 7b: independent whitelist must be non-empty and valid.
-    let Some(allowed_symbols) = parse_allowed_symbols(&control.allowed_symbols_json) else {
+    let Ok(allowed_symbols) = parse_allowed_symbols_json(&control.allowed_symbols_json) else {
         return record_outcome(store, today, now_utc, "BLOCKED_INVALID_WHITELIST", None).await;
     };
 
@@ -370,7 +331,6 @@ async fn run_vts_auto_propose<S: AutoProposeStore>(
     let has_nonzero_targets = signal.targets.iter().any(|target| target.weight_ppm > 0);
     if !is_rebalance_due(
         definition.rebalance_cadence,
-        Some(TradingDate::from_naive(prev_open)),
         TradingDate::from_naive(publication.as_of),
         TradingDate::from_naive(today),
         prev_target_snapshot_sha256,
@@ -405,26 +365,26 @@ async fn run_vts_auto_propose<S: AutoProposeStore>(
         }
     };
     if plan.is_no_trade() {
-        return record_outcome(store, today, now_utc, "SKIPPED_NO_TRADE", None).await;
+        return record_outcome(store, today, now_utc, "NO_TRADE_SKIPPED", None).await;
     }
 
     let intent_id = Uuid::new_v4();
     store
-        .insert_vts_order_intent_with_metadata(
+        .insert_vts_order_intent(&NewVtsOrderIntent {
             intent_id,
-            publication.publication_id,
-            &control.active_strategy_id,
-            publication.as_of,
-            today,
-            &publication.target_snapshot_sha256,
-            &publication.targets_json,
-            &control.price_mode,
-            control.limit_buffer_bps,
-            now_utc,
-            &publication.signal_source,
-            SCHEDULED_AUTO,
-            publication.allowed_universe_sha256.as_deref(),
-        )
+            publication_id: publication.publication_id,
+            strategy_id: control.active_strategy_id.clone(),
+            as_of: publication.as_of,
+            execution_date: today,
+            target_snapshot_sha256: publication.target_snapshot_sha256.clone(),
+            targets_json: publication.targets_json.clone(),
+            price_mode: control.price_mode.clone(),
+            limit_buffer_bps: control.limit_buffer_bps,
+            approved_at: now_utc,
+            signal_source: publication.signal_source.clone(),
+            approval_mode: SCHEDULED_AUTO.to_owned(),
+            allowed_universe_sha256: publication.allowed_universe_sha256.clone(),
+        })
         .await?;
     record_outcome(store, today, now_utc, "PROPOSED", Some(intent_id)).await
 }
@@ -454,23 +414,6 @@ async fn record_outcome<S: AutoProposeStore>(
     })
 }
 
-fn parse_allowed_symbols(value: &Value) -> Option<BTreeSet<InstrumentId>> {
-    let items = value.as_array()?;
-    if items.is_empty() {
-        return None;
-    }
-    let mut symbols = BTreeSet::new();
-    for item in items {
-        let text = item.as_str()?;
-        symbols.insert(InstrumentId::parse_flexible_krx(text).ok()?);
-    }
-    if symbols.is_empty() {
-        None
-    } else {
-        Some(symbols)
-    }
-}
-
 fn parse_publication_signal(
     publication: &Etf11PublicationRow,
     today: NaiveDate,
@@ -479,33 +422,7 @@ fn parse_publication_signal(
     if cash_ppm > 1_000_000 {
         return None;
     }
-    let items = publication.targets_json.as_array()?;
-    if items.is_empty() {
-        return None;
-    }
-    let mut targets = Vec::with_capacity(items.len());
-    for item in items {
-        let object = item.as_object()?;
-        let symbol = object
-            .get("instrument_id")
-            .or_else(|| object.get("symbol"))
-            .and_then(Value::as_str)?;
-        let instrument_id = InstrumentId::parse_flexible_krx(symbol).ok()?;
-        let weight_ppm = object
-            .get("target_weight_ppm")
-            .or_else(|| object.get("weight_ppm"))
-            .or_else(|| object.get("weight"))
-            .and_then(value_as_u32)?;
-        let close_krw = object
-            .get("close_krw")
-            .or_else(|| object.get("close"))
-            .and_then(value_as_i64)?;
-        targets.push(SignalTargetInput {
-            instrument_id,
-            weight_ppm,
-            close_krw,
-        });
-    }
+    let targets = parse_targets_json(&publication.targets_json).ok()?;
     Some(SignalV2Input {
         strategy_config_id: publication.strategy_id.clone(),
         published_run_id: publication.publication_id.to_string(),
@@ -534,13 +451,10 @@ fn parse_balance_state(snapshot: &VtsAccountSnapshotRow) -> Option<VtsBalanceSta
             .get("quantity")
             .or_else(|| object.get("hldg_qty"))
             .and_then(value_as_u64)?;
-        let orderable_quantity = match object
+        let orderable_quantity = object
             .get("orderable_quantity")
             .or_else(|| object.get("ord_psbl_qty"))
-        {
-            Some(value) => value_as_u64(value)?,
-            None => quantity,
-        };
+            .and_then(value_as_u64)?;
         let reference_price_krw = match object
             .get("reference_price_krw")
             .or_else(|| object.get("prpr"))
@@ -597,14 +511,6 @@ fn safety_limits_from_control(control: &VtsControlRow) -> Option<VtsSafetyLimits
             .transpose()
             .ok()?,
     })
-}
-
-fn value_as_u32(value: &Value) -> Option<u32> {
-    match value {
-        Value::Number(number) => u32::try_from(number.as_u64()?).ok(),
-        Value::String(text) => text.trim().parse::<u32>().ok(),
-        _ => None,
-    }
 }
 
 fn value_as_u64(value: &Value) -> Option<u64> {
@@ -748,39 +654,26 @@ mod tests {
                 .collect())
         }
 
-        #[allow(clippy::too_many_arguments)]
-        async fn insert_vts_order_intent_with_metadata(
+        async fn insert_vts_order_intent(
             &self,
-            intent_id: Uuid,
-            publication_id: Uuid,
-            strategy_id: &str,
-            as_of: NaiveDate,
-            execution_date: NaiveDate,
-            target_snapshot_sha256: &str,
-            targets_json: &Value,
-            price_mode: &str,
-            limit_buffer_bps: i32,
-            approved_at: DateTime<Utc>,
-            signal_source: &str,
-            approval_mode: &str,
-            allowed_universe_sha256: Option<&str>,
+            intent: &NewVtsOrderIntent,
         ) -> Result<VtsOrderIntentRow, DbError> {
             let row = VtsOrderIntentRow {
-                intent_id,
-                publication_id,
-                strategy_id: strategy_id.to_owned(),
-                signal_source: signal_source.to_owned(),
-                approval_mode: approval_mode.to_owned(),
-                allowed_universe_sha256: allowed_universe_sha256.map(str::to_owned),
-                as_of,
-                execution_date,
-                target_snapshot_sha256: target_snapshot_sha256.to_owned(),
-                targets_json: targets_json.clone(),
-                price_mode: price_mode.to_owned(),
-                limit_buffer_bps,
+                intent_id: intent.intent_id,
+                publication_id: intent.publication_id,
+                strategy_id: intent.strategy_id.clone(),
+                signal_source: intent.signal_source.clone(),
+                approval_mode: intent.approval_mode.clone(),
+                allowed_universe_sha256: intent.allowed_universe_sha256.clone(),
+                as_of: intent.as_of,
+                execution_date: intent.execution_date,
+                target_snapshot_sha256: intent.target_snapshot_sha256.clone(),
+                targets_json: intent.targets_json.clone(),
+                price_mode: intent.price_mode.clone(),
+                limit_buffer_bps: intent.limit_buffer_bps,
                 status: "APPROVED".to_owned(),
                 cancel_requested: false,
-                approved_at,
+                approved_at: intent.approved_at,
                 claimed_at: None,
                 completed_at: None,
                 error_code: None,
@@ -1099,6 +992,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gate5_rejects_publication_version_and_universe_hash_mismatch() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut wrong_version = happy_state(now_utc());
+        wrong_version
+            .publication
+            .as_mut()
+            .expect("publication")
+            .strategy_version = "9.9.9".to_owned();
+        let store = MockStore::new(wrong_version);
+        let report = run(&store, date(2026, 1, 2), &temp.path().join("missing.kill")).await;
+        assert_outcome(&report, "BLOCKED_STALE_PUBLICATION");
+        assert!(store.inserted().is_empty());
+
+        let mut wrong_hash = happy_state(now_utc());
+        wrong_hash
+            .publication
+            .as_mut()
+            .expect("publication")
+            .allowed_universe_sha256 = Some(format!("sha256:{}", "f".repeat(64)));
+        let store = MockStore::new(wrong_hash);
+        let report = run(&store, date(2026, 1, 2), &temp.path().join("missing.kill")).await;
+        assert_outcome(&report, "BLOCKED_STALE_PUBLICATION");
+        assert!(store.inserted().is_empty());
+    }
+
+    #[tokio::test]
     async fn gate6_active_intent_blocks_and_second_run_is_idempotent() {
         let temp = TempDir::new().expect("tempdir");
         let mut state = happy_state(now_utc());
@@ -1117,6 +1036,18 @@ mod tests {
         assert_eq!(store.inserted().len(), 1);
         assert_eq!(store.outcomes().len(), 2);
         assert_eq!(store.audit_events()[1].2, "OK");
+    }
+
+    #[tokio::test]
+    async fn gate6_same_day_proposed_record_is_idempotent_without_intent_lookup() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut state = happy_state(now_utc());
+        state.control.last_auto_propose_date = Some(date(2026, 1, 2));
+        state.control.last_auto_propose_outcome = Some("PROPOSED".to_owned());
+        let store = MockStore::new(state);
+        let report = run(&store, date(2026, 1, 2), &temp.path().join("missing.kill")).await;
+        assert_outcome(&report, "SKIPPED_ALREADY_PROPOSED");
+        assert!(store.inserted().is_empty());
     }
 
     #[tokio::test]
@@ -1204,9 +1135,24 @@ mod tests {
         }]);
         let store = MockStore::new(state);
         let report = run(&store, date(2026, 1, 2), &temp.path().join("missing.kill")).await;
-        assert_outcome(&report, "SKIPPED_NO_TRADE");
+        assert_outcome(&report, "NO_TRADE_SKIPPED");
         assert!(store.inserted().is_empty());
         assert_eq!(store.audit_events()[0].2, "OK");
+    }
+
+    #[tokio::test]
+    async fn gate7_missing_orderable_quantity_blocks_as_invalid_signal() {
+        let temp = TempDir::new().expect("tempdir");
+        let mut state = happy_state(now_utc());
+        state.snapshot.as_mut().unwrap().holdings_json = json!([{
+            "symbol": "069500",
+            "quantity": 100,
+            "reference_price_krw": 10_000
+        }]);
+        let store = MockStore::new(state);
+        let report = run(&store, date(2026, 1, 2), &temp.path().join("missing.kill")).await;
+        assert_outcome(&report, "BLOCKED_INVALID_SIGNAL");
+        assert!(store.inserted().is_empty());
     }
 
     #[tokio::test]

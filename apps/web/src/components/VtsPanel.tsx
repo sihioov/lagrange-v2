@@ -16,12 +16,14 @@ import {
   patchVtsControl,
   previewVts,
 } from "../api/client";
-import type {
-  VtsControlPatch,
-  VtsExecutionMode,
-  VtsOrderIntent,
-  VtsPreview,
-  VtsPriceMode,
+import {
+  vtsExecutionModeSchema,
+  vtsPriceModeSchema,
+  type VtsControlPatch,
+  type VtsExecutionMode,
+  type VtsOrderIntent,
+  type VtsPreview,
+  type VtsPriceMode,
 } from "../api/schemas";
 import {
   describeError,
@@ -172,6 +174,20 @@ export function VtsPanel() {
   }, [control]);
 
   const allowedSymbols = control?.allowed_symbols_json ?? [];
+  const boundStrategyDefinition = useMemo(
+    () =>
+      (strategies.data ?? []).find(
+        (strategy) => strategy.strategy_id === (control?.active_strategy_id ?? activeStrategyId),
+      ) ?? null,
+    [strategies.data, control?.active_strategy_id, activeStrategyId],
+  );
+  const canShrinkWhitelist = useMemo(() => {
+    if (!boundStrategyDefinition || boundStrategyDefinition.allowed_universe.length === 0) {
+      return false;
+    }
+    const universeSet = new Set(boundStrategyDefinition.allowed_universe);
+    return allowedSymbols.some((symbol) => !universeSet.has(symbol));
+  }, [boundStrategyDefinition, allowedSymbols]);
   const lastAutoProposeOutcome = control?.last_auto_propose_outcome ?? null;
   const hasAutoProposeStatus =
     control?.last_auto_propose_date != null ||
@@ -297,6 +313,17 @@ export function VtsPanel() {
     }
   };
 
+  const requestShrinkWhitelist = () => {
+    if (!boundStrategyDefinition || boundStrategyDefinition.allowed_universe.length === 0) {
+      return;
+    }
+    setActionError(null);
+    setPendingPatch({
+      allowed_symbols: [...boundStrategyDefinition.allowed_universe],
+    });
+    setModalKind("control");
+  };
+
   const handleStepUpConfirm = async (code: string) => {
     if (modalKind === "approve") {
       const result = await createVtsIntent({
@@ -321,10 +348,14 @@ export function VtsPanel() {
       return;
     }
     if (modalKind === "control" && pendingPatch) {
+      const bindingUpdated =
+        pendingPatch.active_strategy_id !== undefined ||
+        pendingPatch.allowed_symbols !== undefined ||
+        pendingPatch.execution_mode !== undefined;
       await patchVtsControl({ ...pendingPatch, totp_code: code });
       setModalKind(null);
       setPendingPatch(null);
-      setNotice(t(locale, "vts.bindingSaved"));
+      setNotice(t(locale, bindingUpdated ? "vts.bindingSaved" : "common.saved"));
       vts.reload();
     }
   };
@@ -506,9 +537,12 @@ export function VtsPanel() {
                   <select
                     className="select"
                     value={executionMode}
-                    onChange={(event) =>
-                      setExecutionMode(event.target.value as VtsExecutionMode)
-                    }
+                    onChange={(event) => {
+                      const parsed = vtsExecutionModeSchema.safeParse(event.target.value);
+                      if (parsed.success) {
+                        setExecutionMode(parsed.data);
+                      }
+                    }}
                   >
                     <option value="MANUAL_OTP">
                       {t(locale, "vts.executionMode.MANUAL_OTP")}
@@ -529,6 +563,15 @@ export function VtsPanel() {
                     {symbol}
                   </Badge>
                 ))}
+                {canShrinkWhitelist && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={requestShrinkWhitelist}
+                  >
+                    {t(locale, "vts.shrinkWhitelist")}
+                  </button>
+                )}
               </div>
               <p className="small muted">{t(locale, "vts.allowedSymbolsHint")}</p>
               <h3>{t(locale, "vts.autoProposeStatus")}</h3>
@@ -568,7 +611,12 @@ export function VtsPanel() {
                   <select
                     className="select"
                     value={priceMode}
-                    onChange={(event) => setPriceMode(event.target.value as VtsPriceMode)}
+                    onChange={(event) => {
+                      const parsed = vtsPriceModeSchema.safeParse(event.target.value);
+                      if (parsed.success) {
+                        setPriceMode(parsed.data);
+                      }
+                    }}
                   >
                     <option value="prior_close">{t(locale, "vts.priceMode.prior_close")}</option>
                     <option value="buffer_limit">{t(locale, "vts.priceMode.buffer_limit")}</option>

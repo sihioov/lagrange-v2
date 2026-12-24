@@ -11,12 +11,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-INSERT INTO schema_migrations (version) VALUES ('0001_init')
-ON CONFLICT (version) DO NOTHING;
-
-INSERT INTO schema_migrations (version) VALUES ('0002_strategy_platform')
-ON CONFLICT (version) DO NOTHING;
-
 -- =====================================================================
 -- 2. 종목 카탈로그
 -- =====================================================================

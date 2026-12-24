@@ -15,9 +15,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveTime, Utc, Weekday};
 use lagrange_core::domain::{InstrumentId, OrderSide, TradingDate, UtcTimestamp};
 use lagrange_core::execution::{
-    SafetyLimitsPolicy, SignalTargetInput, SignalV2Input, VtsBalanceState, VtsBlockReason,
-    VtsHoldingState, VtsPriceMode, VtsSafetyLimits, plan_rebalance,
+    SafetyLimitsPolicy, SignalV2Input, VtsBalanceState, VtsBlockReason, VtsHoldingState,
+    VtsPriceMode, VtsSafetyLimits, plan_rebalance,
 };
+use lagrange_core::registry::{parse_allowed_symbols_json, parse_targets_json};
 use serde_json::{Value as JsonValue, json};
 use thiserror::Error;
 use uuid::Uuid;
@@ -236,6 +237,9 @@ impl<T: VtsHttpTransport, S: VtsStore, W: WebhookTransport> VtsWorker<T, S, W> {
         {
             return Ok(());
         }
+        if !self.webhook.is_enabled() {
+            return Ok(());
+        }
         let payload = WebhookPayload::auto_propose_blocked(
             control.active_strategy_id.clone(),
             control.last_auto_propose_date,
@@ -243,6 +247,7 @@ impl<T: VtsHttpTransport, S: VtsStore, W: WebhookTransport> VtsWorker<T, S, W> {
         );
         if let Err(code) = self.webhook.notify(&payload).await {
             eprintln!("kis-vts-executor webhook error={code}");
+            return Ok(());
         }
         self.store.mark_auto_propose_notified(proposed_at).await?;
         Ok(())
@@ -296,7 +301,7 @@ impl<T: VtsHttpTransport, S: VtsStore, W: WebhookTransport> VtsWorker<T, S, W> {
 
         let active_outcome = match self.store.find_active_intent().await? {
             Some(intent) if intent.status == "UNKNOWN_LOCKED" => {
-                Some(self.reconcile_unknown_intent(intent).await?)
+                Some(self.reconcile_unknown_intent(intent, true).await?)
             }
             Some(intent) => Some(self.reconcile_active_intent(intent).await?),
             None => None,
@@ -327,15 +332,25 @@ impl<T: VtsHttpTransport, S: VtsStore, W: WebhookTransport> VtsWorker<T, S, W> {
         self.emit_intent_webhook(WebhookEventKind::IntentClaimed, &intent, &[], None)
             .await;
 
-        self.execute_intent(intent, control, balance).await
+        self.execute_intent(intent, balance).await
     }
 
     async fn execute_intent(
         &self,
         intent: VtsOrderIntentRow,
-        control: VtsControlRow,
         balance: VtsBalanceSnapshot,
     ) -> Result<TickOutcome, WorkerError> {
+        let control = self.store.get_control().await?;
+        if intent.strategy_id != control.active_strategy_id {
+            self.complete_intent_notified(&intent, &[], "HALTED", Some("STRATEGY_MISMATCH"))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
+        if intent.approval_mode == "SCHEDULED_AUTO" && control.execution_mode != "SCHEDULED_AUTO" {
+            self.complete_intent_notified(&intent, &[], "HALTED", Some("EXECUTION_MODE_MISMATCH"))
+                .await?;
+            return Ok(TickOutcome::Halted);
+        }
         let signal = match parse_intent_signal(&intent) {
             Some(signal) => signal,
             None => {
@@ -345,8 +360,7 @@ impl<T: VtsHttpTransport, S: VtsStore, W: WebhookTransport> VtsWorker<T, S, W> {
             }
         };
 
-        let Some(allowed_symbols) = parse_allowed_symbols_json(&control.allowed_symbols_json)
-        else {
+        let Ok(allowed_symbols) = parse_allowed_symbols_json(&control.allowed_symbols_json) else {
             self.complete_intent_notified(&intent, &[], "HALTED", Some("INVALID_WHITELIST"))
                 .await?;
             return Ok(TickOutcome::Halted);
@@ -743,6 +757,7 @@ impl<T: VtsHttpTransport, S: VtsStore, W: WebhookTransport> VtsWorker<T, S, W> {
     async fn reconcile_unknown_intent(
         &self,
         intent: VtsOrderIntentRow,
+        already_unknown_locked: bool,
     ) -> Result<TickOutcome, WorkerError> {
         let mut legs = self.store.list_legs_for_intent(intent.intent_id).await?;
         let records = self
@@ -811,8 +826,15 @@ impl<T: VtsHttpTransport, S: VtsStore, W: WebhookTransport> VtsWorker<T, S, W> {
             self.store
                 .set_intent_status(intent.intent_id, "UNKNOWN_LOCKED", error_code)
                 .await?;
-            self.emit_intent_webhook(WebhookEventKind::UnknownLocked, &intent, &legs, error_code)
+            if !already_unknown_locked {
+                self.emit_intent_webhook(
+                    WebhookEventKind::UnknownLocked,
+                    &intent,
+                    &legs,
+                    error_code,
+                )
                 .await;
+            }
             Ok(TickOutcome::UnknownLocked)
         }
     }
@@ -838,7 +860,7 @@ impl<T: VtsHttpTransport, S: VtsStore, W: WebhookTransport> VtsWorker<T, S, W> {
                 )
                 .await?;
             let locked = self.store.get_intent(intent.intent_id).await?;
-            return self.reconcile_unknown_intent(locked).await;
+            return self.reconcile_unknown_intent(locked, false).await;
         }
 
         if let Some(index) = legs
@@ -1389,7 +1411,7 @@ fn balance_to_state(snapshot: &VtsBalanceSnapshot) -> Result<VtsBalanceState, &'
 }
 
 fn parse_intent_signal(intent: &VtsOrderIntentRow) -> Option<SignalV2Input> {
-    let targets = parse_targets(&intent.targets_json)?;
+    let targets = parse_targets_json(&intent.targets_json).ok()?;
     if targets.is_empty() {
         return None;
     }
@@ -1413,106 +1435,6 @@ fn parse_intent_signal(intent: &VtsOrderIntentRow) -> Option<SignalV2Input> {
         cash_ppm,
         targets,
     })
-}
-
-fn parse_allowed_symbols_json(value: &JsonValue) -> Option<BTreeSet<InstrumentId>> {
-    let items = value.as_array()?;
-    if items.is_empty() {
-        return None;
-    }
-    let mut symbols = BTreeSet::new();
-    for item in items {
-        let text = item.as_str()?;
-        symbols.insert(InstrumentId::parse_flexible_krx(text).ok()?);
-    }
-    if symbols.is_empty() {
-        None
-    } else {
-        Some(symbols)
-    }
-}
-
-fn parse_targets(value: &JsonValue) -> Option<Vec<SignalTargetInput>> {
-    let mut targets = Vec::new();
-    match value {
-        JsonValue::Array(items) => {
-            for item in items {
-                targets.push(parse_target_item(item)?);
-            }
-        }
-        JsonValue::Object(object) => {
-            if let Some(JsonValue::Array(items)) =
-                object.get("targets").or_else(|| object.get("items"))
-            {
-                for item in items {
-                    targets.push(parse_target_item(item)?);
-                }
-            } else {
-                for (symbol, item) in object {
-                    let instrument_id = InstrumentId::parse_flexible_krx(symbol).ok()?;
-                    let fields = item.as_object()?;
-                    let weight = fields
-                        .get("target_weight_ppm")
-                        .or_else(|| fields.get("weight_ppm"))
-                        .or_else(|| fields.get("weight"))
-                        .and_then(value_as_u32)?;
-                    let close_krw = fields
-                        .get("close_krw")
-                        .or_else(|| fields.get("close"))
-                        .and_then(value_as_i64)?;
-                    targets.push(SignalTargetInput {
-                        instrument_id,
-                        weight_ppm: weight,
-                        close_krw,
-                    });
-                }
-            }
-        }
-        _ => return None,
-    }
-    Some(targets)
-}
-
-fn parse_target_item(item: &JsonValue) -> Option<SignalTargetInput> {
-    let object = item.as_object()?;
-    let symbol = object
-        .get("instrument_id")
-        .or_else(|| object.get("symbol"))
-        .and_then(JsonValue::as_str)?;
-    let instrument_id = InstrumentId::parse_flexible_krx(symbol).ok()?;
-    let weight_ppm = object
-        .get("target_weight_ppm")
-        .or_else(|| object.get("weight_ppm"))
-        .or_else(|| object.get("weight"))
-        .and_then(value_as_u32)?;
-    let close_krw = object
-        .get("close_krw")
-        .or_else(|| object.get("close"))
-        .and_then(value_as_i64)?;
-    Some(SignalTargetInput {
-        instrument_id,
-        weight_ppm,
-        close_krw,
-    })
-}
-
-fn value_as_u32(value: &JsonValue) -> Option<u32> {
-    match value {
-        JsonValue::Number(number) => {
-            let raw = number.as_u64()?;
-            u32::try_from(raw).ok()
-        }
-        JsonValue::String(text) => text.trim().parse::<u32>().ok(),
-        _ => None,
-    }
-}
-
-fn value_as_i64(value: &JsonValue) -> Option<i64> {
-    match value {
-        JsonValue::Number(number) => number.as_i64(),
-        JsonValue::String(text) => text.trim().parse::<i64>().ok(),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -3853,5 +3775,175 @@ mod tests {
         assert_eq!(broker.order_posts().len(), 2);
         assert_eq!(store.single_intent().status, "COMPLETED");
         assert!(transport.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn intent_strategy_mismatch_halts_without_submitting_orders() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        let mut intent = approved_intent(test_date());
+        intent.strategy_id = "dual_momentum".to_owned();
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Halted);
+        assert!(broker.order_posts().is_empty());
+        let stored = store.single_intent();
+        assert_eq!(stored.status, "HALTED");
+        assert_eq!(stored.error_code.as_deref(), Some("STRATEGY_MISMATCH"));
+    }
+
+    #[tokio::test]
+    async fn scheduled_auto_intent_halts_when_execution_mode_is_manual() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        let mut intent = approved_intent(test_date());
+        intent.approval_mode = "SCHEDULED_AUTO".to_owned();
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+        let worker = make_worker(
+            broker.clone(),
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+        );
+
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::Halted);
+        assert!(broker.order_posts().is_empty());
+        let stored = store.single_intent();
+        assert_eq!(stored.status, "HALTED");
+        assert_eq!(
+            stored.error_code.as_deref(),
+            Some("EXECUTION_MODE_MISMATCH")
+        );
+    }
+
+    fn blocked_auto_propose_control(bound: String) -> VtsControlRow {
+        let mut control = control_row(false, Some(bound));
+        let proposed_at = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 0, 0)
+            .single()
+            .expect("timestamp");
+        control.last_auto_propose_date = NaiveDate::from_ymd_opt(2026, 12, 23);
+        control.last_auto_propose_outcome = Some("BLOCKED_KILL_SWITCH".to_owned());
+        control.last_auto_propose_at = Some(proposed_at);
+        control.last_auto_propose_notified_at = None;
+        control
+    }
+
+    #[tokio::test]
+    async fn failed_webhook_does_not_advance_auto_propose_notified_at() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        let store = FakeStore::new(blocked_auto_propose_control(bound), Vec::new());
+        let transport = RecordingWebhook::failing();
+        let webhook = WebhookNotifier::enabled(
+            Secret::new("https://hooks.example/secret".to_owned()),
+            transport.clone(),
+        );
+        let worker = make_worker_at_with_webhook(
+            broker,
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+            kst_datetime(2026, 12, 23, 8, 41, 0),
+            webhook,
+        );
+
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::OutsideMarketHours);
+        assert!(transport.sent().is_empty());
+        assert_eq!(store.control().last_auto_propose_notified_at, None);
+    }
+
+    #[tokio::test]
+    async fn disabled_webhook_does_not_advance_auto_propose_notified_at() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        let store = FakeStore::new(blocked_auto_propose_control(bound), Vec::new());
+        let transport = RecordingWebhook::default();
+        let webhook = WebhookNotifier::disabled(transport.clone());
+        let worker = make_worker_at_with_webhook(
+            broker,
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+            kst_datetime(2026, 12, 23, 8, 41, 0),
+            webhook,
+        );
+
+        let outcome = worker.run_tick().await.expect("tick");
+        assert_eq!(outcome, TickOutcome::OutsideMarketHours);
+        assert!(transport.sent().is_empty());
+        assert_eq!(store.control().last_auto_propose_notified_at, None);
+    }
+
+    #[tokio::test]
+    async fn unresolved_unknown_locked_intent_notifies_only_on_transition() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bound = fingerprint("50123456");
+        let broker = MockBroker::new_default();
+        let mut intent = approved_intent(test_date());
+        intent.status = "SELLING".to_owned();
+        intent.claimed_at = Some(Utc::now());
+        let intent_id = intent.intent_id;
+        let store = FakeStore::new(control_row(false, Some(bound)), vec![intent]);
+        let leg = store
+            .insert_leg(&NewVtsOrderLeg {
+                leg_id: Uuid::new_v4(),
+                intent_id,
+                sequence_no: 0,
+                side: OrderSide::Sell,
+                symbol: "114260".to_owned(),
+                planned_qty: 500,
+                limit_price_krw: 10_000,
+            })
+            .await
+            .expect("leg");
+        let mut update = LegExecutionUpdate::from_leg(&leg);
+        update.state = "UNKNOWN".to_owned();
+        update.reconciliation_state = "unresolved".to_owned();
+        update.error_code = Some("SUBMISSION_AMBIGUOUS".to_owned());
+        store
+            .update_leg_execution(leg.leg_id, &update)
+            .await
+            .expect("lock unknown");
+
+        let transport = RecordingWebhook::default();
+        let webhook = WebhookNotifier::enabled(
+            Secret::new("https://hooks.example/secret".to_owned()),
+            transport.clone(),
+        );
+        let worker = make_worker_at_with_webhook(
+            broker,
+            store.clone(),
+            temp.path().join("missing.kill"),
+            "50123456",
+            kst_datetime(2026, 12, 23, 9, 0, 0),
+            webhook,
+        );
+
+        let outcome = worker.run_tick().await.expect("first tick");
+        assert_eq!(outcome, TickOutcome::UnknownLocked);
+        assert_eq!(store.single_intent().status, "UNKNOWN_LOCKED");
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["event_code"], "UNKNOWN_LOCKED");
+
+        let outcome = worker.run_tick().await.expect("second tick");
+        assert_eq!(outcome, TickOutcome::UnknownLocked);
+        assert_eq!(store.single_intent().status, "UNKNOWN_LOCKED");
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
     }
 }

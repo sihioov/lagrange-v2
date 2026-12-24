@@ -24,7 +24,7 @@ pub const KIS_VTS_ORIGIN: &str = kis_vts::KIS_VTS_ORIGIN;
 
 use crate::kis_vts::{KisVtsClient, ReqwestVtsTransport, VtsCredentials};
 use crate::vts_db::VtsPgRepo;
-use crate::webhook::{ReqwestWebhookTransport, WebhookNotifier};
+use crate::webhook::{ReqwestWebhookTransport, WebhookNotifier, WebhookPayload};
 use crate::worker::VtsWorker;
 
 #[derive(Debug, Parser)]
@@ -86,12 +86,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Some(url) => WebhookNotifier::enabled(url, webhook_transport),
         None => WebhookNotifier::disabled(webhook_transport),
     };
+    let worker_webhook = webhook.clone();
     let worker = VtsWorker::with_clock_and_webhook(
         client,
         repo,
         kill_file,
         Arc::new(worker::default_kst_clock),
-        webhook,
+        worker_webhook,
     );
 
     let tick_seconds = resolve_tick_seconds(cli.tick_seconds);
@@ -106,15 +107,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
 
     let mut interval = tokio::time::interval(Duration::from_secs(tick_seconds.max(1)));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_error_code: Option<&'static str> = None;
     loop {
         tokio::select! {
             _ = interval.tick() => {
                 match worker.run_tick().await {
                     Ok(outcome) => {
+                        last_error_code = None;
                         println!("kis-vts-executor tick outcome={}", outcome.as_str());
                     }
                     Err(error) => {
-                        eprintln!("kis-vts-executor tick error={}", error.code());
+                        let code = error.code();
+                        eprintln!("kis-vts-executor tick error={code}");
+                        if last_error_code != Some(code) {
+                            let payload = WebhookPayload::worker_error(None, code);
+                            if let Err(webhook_code) = webhook.notify(&payload).await {
+                                eprintln!("kis-vts-executor webhook error={webhook_code}");
+                            }
+                            last_error_code = Some(code);
+                        }
                     }
                 }
             }

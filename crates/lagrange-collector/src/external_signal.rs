@@ -1,17 +1,13 @@
 //! `EXTERNAL_SIGNAL` publication CLI boundary (`publish-signal --file`).
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::str::FromStr;
 
 use async_trait::async_trait;
-use lagrange_core::domain::InstrumentId;
 use lagrange_core::etf11::{Etf11TargetSnapshot, Reason};
-use lagrange_core::execution::{ExecutionError, reject_forbidden_credential_keys};
+use lagrange_core::execution::ExecutionError;
 use lagrange_core::registry::{
-    RebalanceCadence, RegistryError, ReturnBasis, StrategyDefinition, StrategyEngineKind,
-    StrategyFamily, StrategyStatus, ValidatedExternalSignal, validate_external_signal_json,
+    RegistryError, StrategyDefinition, ValidatedExternalSignal, validate_external_signal_json,
 };
 use lagrange_store::db::{
     DbError, Etf11PublicationRow, NewEtf11Publication, PgAppRepo, StrategyRegistryRow,
@@ -70,52 +66,6 @@ impl ExternalSignalStore for PgAppRepo {
     }
 }
 
-pub fn parse_allowed_universe_json(value: &Value) -> Result<Vec<InstrumentId>, RegistryError> {
-    let items = value.as_array().ok_or_else(|| {
-        RegistryError::InvalidValue("allowed_universe_json must be an array".to_owned())
-    })?;
-    let mut universe = BTreeSet::new();
-    for item in items {
-        let text = item.as_str().ok_or_else(|| {
-            RegistryError::InvalidValue("allowed_universe_json entries must be strings".to_owned())
-        })?;
-        universe.insert(InstrumentId::parse(text)?);
-    }
-    Ok(universe.into_iter().collect())
-}
-
-pub fn strategy_definition_from_registry_row(
-    row: &StrategyRegistryRow,
-) -> Result<StrategyDefinition, RegistryError> {
-    let engine_kind = StrategyEngineKind::from_str(&row.engine_kind)?;
-    let strategy_family = StrategyFamily::from_str(&row.strategy_family)?;
-    let status = StrategyStatus::from_str(&row.status)?;
-    let rebalance_cadence = RebalanceCadence::from_str(&row.rebalance_cadence)?;
-    let return_basis = ReturnBasis::from_str(&row.return_basis)?;
-    let max_active_positions = u16::try_from(row.max_active_positions).map_err(|_| {
-        RegistryError::InvalidValue("max_active_positions is out of range".to_owned())
-    })?;
-    let max_single_weight_ppm = u32::try_from(row.max_single_weight_ppm).map_err(|_| {
-        RegistryError::InvalidValue("max_single_weight_ppm is out of range".to_owned())
-    })?;
-    let allowed_universe = parse_allowed_universe_json(&row.allowed_universe_json)?;
-    Ok(StrategyDefinition {
-        strategy_id: row.strategy_id.clone(),
-        engine_kind,
-        strategy_family,
-        strategy_version: row.strategy_version.clone(),
-        display_name_ko: row.display_name_ko.clone(),
-        display_name_en: row.display_name_en.clone(),
-        status,
-        rebalance_cadence,
-        allowed_universe,
-        max_active_positions,
-        max_single_weight_ppm,
-        min_recommended_nav_krw: row.min_recommended_nav_krw,
-        return_basis,
-    })
-}
-
 pub async fn publish_signal_from_path<S: ExternalSignalStore>(
     store: &S,
     path: &Path,
@@ -137,7 +87,6 @@ pub async fn publish_signal_json<S: ExternalSignalStore>(
     }
     let document: Value =
         serde_json::from_slice(raw).map_err(|_| ExternalSignalError::MalformedJson)?;
-    reject_forbidden_credential_keys(&document)?;
     let strategy_id = document
         .as_object()
         .and_then(|object| object.get("strategy_id"))
@@ -153,7 +102,7 @@ pub async fn publish_signal_json<S: ExternalSignalStore>(
         .get_strategy_registry(&strategy_id)
         .await?
         .ok_or_else(|| RegistryError::UnknownStrategy(strategy_id.clone()))?;
-    let definition = strategy_definition_from_registry_row(&row)?;
+    let definition = row.to_definition()?;
     let validated = validate_external_signal_json(&document, &definition)?;
     let publication = publication_from_validated(&validated, &definition)?;
     let published = store.publish_etf11_batch(&[publication]).await?;
@@ -300,7 +249,7 @@ mod tests {
             allowed_universe_json: universe,
             allowed_universe_sha256: format!("sha256:{}", "a".repeat(64)),
             max_active_positions: 2,
-            max_single_weight_ppm: 495_000,
+            max_single_weight_ppm: 600_000,
             min_recommended_nav_krw: 1_000_000,
             return_basis: "PRICE_RETURN_ONLY".to_owned(),
             params_json: json!({}),
@@ -342,7 +291,7 @@ mod tests {
     async fn valid_external_signal_publishes_with_external_source_and_universe_hash() {
         let row = registry_row("EXTERNAL_SIGNAL", "SHADOW");
         let expected_hash = {
-            let def = strategy_definition_from_registry_row(&row).expect("definition");
+            let def = row.to_definition().expect("definition");
             def.allowed_universe_sha256().as_str().to_owned()
         };
         let store = MockStore::with_row(row);
@@ -373,7 +322,9 @@ mod tests {
             .expect_err("credential key");
         assert!(matches!(
             error,
-            ExternalSignalError::Execution(ExecutionError::ForbiddenCredentialKey(_))
+            ExternalSignalError::Registry(RegistryError::Execution(
+                ExecutionError::ForbiddenCredentialKey(_)
+            ))
         ));
         assert!(store.published().is_empty());
 
@@ -384,7 +335,9 @@ mod tests {
             .expect_err("nested credential key");
         assert!(matches!(
             error,
-            ExternalSignalError::Execution(ExecutionError::ForbiddenCredentialKey(_))
+            ExternalSignalError::Registry(RegistryError::Execution(
+                ExecutionError::ForbiddenCredentialKey(_)
+            ))
         ));
         assert!(store.published().is_empty());
     }

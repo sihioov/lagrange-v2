@@ -17,6 +17,13 @@ use uuid::Uuid;
 
 use crate::kis_vts::BrokerOrderIdentity;
 
+const LOCK_CONTROL_SQL: &str = r#"
+SELECT id
+FROM vts_control
+WHERE id = 1
+FOR UPDATE
+"#;
+
 const SELECT_CONTROL_SQL: &str = r#"
 SELECT
     id,
@@ -283,7 +290,8 @@ WHERE broker_order_date = $1
   AND broker_order_time IS NOT NULL
 "#;
 
-const ALL_SQL: [&str; 14] = [
+const ALL_SQL: [&str; 15] = [
+    LOCK_CONTROL_SQL,
     SELECT_CONTROL_SQL,
     BIND_ACCOUNT_FINGERPRINT_SQL,
     MARK_AUTO_PROPOSE_NOTIFIED_SQL,
@@ -594,10 +602,16 @@ impl VtsStore for VtsPgRepo {
         &self,
         execution_date: NaiveDate,
     ) -> Result<Option<VtsOrderIntentRow>, VtsDbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(LOCK_CONTROL_SQL)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(VtsDbError::ControlMissing)?;
         let row = sqlx::query(CLAIM_NEXT_APPROVED_SQL)
             .bind(execution_date)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
+        tx.commit().await?;
         row.as_ref().map(map_intent).transpose()
     }
 
