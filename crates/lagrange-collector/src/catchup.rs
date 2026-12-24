@@ -195,6 +195,9 @@ pub fn parse_kis_daily_bars(
         let row = row
             .as_object()
             .ok_or(CatchupError::InvalidResponse("output2_row"))?;
+        if row.is_empty() {
+            continue;
+        }
         let date_text = field_text(row, "stck_bsop_date")?;
         let trading_date = parse_compact_date(date_text)?;
         let open = parse_price_field(row, "stck_oprc")?;
@@ -229,6 +232,9 @@ pub fn parse_kis_daily_bars(
             volume,
             trading_value,
         });
+    }
+    if !rows.is_empty() && bars.is_empty() {
+        return Err(CatchupError::MissingData("daily_bars"));
     }
     bars.sort_by_key(|bar| bar.trading_date);
     Ok(bars)
@@ -1101,7 +1107,7 @@ fn parse_calendar_response(body: &[u8]) -> Result<Vec<(TradingDate, bool)>, Catc
     Ok(parsed)
 }
 
-fn bars_equal(left: &DailyBar, right: &DailyBar) -> bool {
+pub(crate) fn bars_equal(left: &DailyBar, right: &DailyBar) -> bool {
     left.open == right.open
         && left.high == right.high
         && left.low == right.low
@@ -1109,7 +1115,7 @@ fn bars_equal(left: &DailyBar, right: &DailyBar) -> bool {
         && left.volume == right.volume
 }
 
-fn curated_row_to_daily(row: &CuratedBarRow) -> Result<DailyBar, CatchupError> {
+pub(crate) fn curated_row_to_daily(row: &CuratedBarRow) -> Result<DailyBar, CatchupError> {
     let volume = u64::try_from(row.volume).map_err(|_| CatchupError::Arithmetic)?;
     let trading_value = row
         .trading_value
@@ -1129,7 +1135,7 @@ fn curated_row_to_daily(row: &CuratedBarRow) -> Result<DailyBar, CatchupError> {
     })
 }
 
-fn parsed_to_curated_row(
+pub(crate) fn parsed_to_curated_row(
     bar: &ParsedBar,
     raw_hash: ContentHash,
     batch_id: &str,
@@ -1246,7 +1252,7 @@ fn discover_years(root: &Path, instrument: &InstrumentId) -> Result<Vec<i32>, Ca
     Ok(years)
 }
 
-fn latest_version(
+pub(crate) fn latest_version(
     root: &Path,
     instrument: &InstrumentId,
     year: i32,
@@ -1278,7 +1284,7 @@ fn latest_version(
     Ok(best)
 }
 
-fn load_latest_curated_rows(
+pub(crate) fn load_latest_curated_rows(
     root: &ReadOnlyDataRoot,
     instrument: &InstrumentId,
 ) -> Result<Vec<CuratedBarRow>, CatchupError> {
@@ -1310,7 +1316,7 @@ fn latest_curated_etf11_date(root: &ReadOnlyDataRoot) -> Result<Option<TradingDa
     Ok(latest_common)
 }
 
-fn write_curated_rows_for_version(
+pub(crate) fn write_curated_rows_for_version(
     root: &WritableDataRoot,
     instrument: &InstrumentId,
     version: u32,
@@ -1452,6 +1458,46 @@ mod tests {
         assert_eq!(bars[1].volume, 1234);
         assert_eq!(bars[1].trading_value, Some(125_000));
         assert_eq!(bars[1].instrument_id, symbol);
+    }
+
+    #[test]
+    fn parse_daily_bars_skips_empty_output2_object_rows() {
+        let symbol = instrument("005930");
+        let body = json!({
+            "rt_cd": "0",
+            "output1": {},
+            "output2": [
+                {},
+                {
+                    "stck_bsop_date": "20261223",
+                    "stck_oprc": "100",
+                    "stck_hgpr": "101",
+                    "stck_lwpr": "99",
+                    "stck_clpr": "100.5",
+                    "acml_vol": "1000",
+                    "acml_tr_pbmn": "100000"
+                }
+            ]
+        })
+        .to_string();
+        let bars = parse_kis_daily_bars(&symbol, body.as_bytes()).expect("bars");
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].trading_date, date(2026, 12, 23));
+    }
+
+    #[test]
+    fn parse_daily_bars_rejects_all_empty_output2_object_rows() {
+        let symbol = instrument("005930");
+        let body = json!({
+            "rt_cd": "0",
+            "output1": {},
+            "output2": [{}]
+        })
+        .to_string();
+        assert!(matches!(
+            parse_kis_daily_bars(&symbol, body.as_bytes()),
+            Err(CatchupError::MissingData("daily_bars"))
+        ));
     }
 
     #[test]
