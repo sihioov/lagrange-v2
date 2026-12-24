@@ -345,6 +345,14 @@ pub fn compute_etf11_publications_from_root(
         Err(error) => return Err(error.into()),
     };
 
+    let allowed_universe_sha256 = Some(
+        ContentHash::from_bytes(
+            &serde_json::to_vec(&KR_ETF_CORE_INSTRUMENTS)
+                .map_err(|_| CatchupError::Serialization)?,
+        )
+        .as_str()
+        .to_owned(),
+    );
     let mut publications = Vec::with_capacity(Etf11StrategyId::ALL.len());
     for strategy in Etf11StrategyId::ALL {
         let snapshot = compute_etf11_target(strategy, &panel, as_of)?;
@@ -359,6 +367,8 @@ pub fn compute_etf11_publications_from_root(
             portfolio_reasons_json: etf11_reasons_json(&snapshot.portfolio_reasons),
             data_manifest_sha256: data_manifest_sha256.clone(),
             target_snapshot_sha256: snapshot.target_snapshot_sha256.as_str().to_owned(),
+            signal_source: "RULE_ENGINE".to_owned(),
+            allowed_universe_sha256: allowed_universe_sha256.clone(),
         });
     }
     Ok(publications)

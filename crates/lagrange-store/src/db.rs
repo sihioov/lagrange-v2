@@ -19,6 +19,10 @@ use uuid::Uuid;
 /// The complete initial schema, applied once by the `migrator` role.
 pub const INIT_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql");
 
+/// Strategy platform schema, applied after `0001_init.sql` by the `migrator` role.
+pub const STRATEGY_PLATFORM_SCHEMA_SQL: &str =
+    include_str!("../migrations/0002_strategy_platform.sql");
+
 /// Transaction-scoped advisory lock key serializing active stock registrations.
 const STOCK_UNIVERSE_LOCK_KEY: i64 = 0x4c41_4752_5354_4b32;
 
@@ -45,6 +49,34 @@ pub enum DbError {
 /// Applies `0001_init.sql` as the `migrator` role on a fresh database.
 pub async fn apply_init_schema(pool: &PgPool) -> Result<(), DbError> {
     sqlx::raw_sql(INIT_SCHEMA_SQL).execute(pool).await?;
+    Ok(())
+}
+
+/// Applies `0002_strategy_platform.sql` as the `migrator` role.
+pub async fn apply_strategy_platform_migration(pool: &PgPool) -> Result<(), DbError> {
+    sqlx::raw_sql(STRATEGY_PLATFORM_SCHEMA_SQL)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Applies both migrations sequentially on a fresh database. Safe to re-run
+/// when the base schema or platform migration is already present.
+pub async fn apply_all_migrations(pool: &PgPool) -> Result<(), DbError> {
+    let base_initialized: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.owner_auth_state') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !base_initialized {
+        apply_init_schema(pool).await?;
+    }
+    let platform_initialized: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.strategy_registry') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !platform_initialized {
+        apply_strategy_platform_migration(pool).await?;
+    }
     Ok(())
 }
 
@@ -453,7 +485,7 @@ impl PgAppRepo {
         for strategy_id in &seen {
             sqlx::query(
                 r#"
-                UPDATE etf11_publications
+                UPDATE strategy_publications
                 SET is_current = FALSE
                 WHERE strategy_id = $1 AND is_current = TRUE
                 "#,
@@ -467,12 +499,13 @@ impl PgAppRepo {
         for publication in pubs {
             let row = sqlx::query(
                 r#"
-                INSERT INTO etf11_publications (
+                INSERT INTO strategy_publications (
                     as_of, strategy_id, strategy_version, cash_weight_ppm,
                     targets_json, portfolio_reasons_json, data_manifest_sha256,
-                    target_snapshot_sha256, is_current, published_at
+                    target_snapshot_sha256, signal_source, allowed_universe_sha256,
+                    is_current, published_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, now())
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE, now())
                 ON CONFLICT (as_of, strategy_id, target_snapshot_sha256)
                 DO UPDATE SET
                     strategy_version = EXCLUDED.strategy_version,
@@ -480,11 +513,14 @@ impl PgAppRepo {
                     targets_json = EXCLUDED.targets_json,
                     portfolio_reasons_json = EXCLUDED.portfolio_reasons_json,
                     data_manifest_sha256 = EXCLUDED.data_manifest_sha256,
+                    signal_source = EXCLUDED.signal_source,
+                    allowed_universe_sha256 = EXCLUDED.allowed_universe_sha256,
                     is_current = TRUE,
                     published_at = now()
                 RETURNING publication_id, as_of, strategy_id, strategy_version,
                           cash_weight_ppm, targets_json, portfolio_reasons_json,
-                          data_manifest_sha256, target_snapshot_sha256, is_current,
+                          data_manifest_sha256, target_snapshot_sha256,
+                          signal_source, allowed_universe_sha256, is_current,
                           published_at
                 "#,
             )
@@ -496,6 +532,8 @@ impl PgAppRepo {
             .bind(&publication.portfolio_reasons_json)
             .bind(&publication.data_manifest_sha256)
             .bind(&publication.target_snapshot_sha256)
+            .bind(&publication.signal_source)
+            .bind(publication.allowed_universe_sha256.as_deref())
             .fetch_one(&mut *tx)
             .await?;
             out.push(map_etf11_publication(&row)?);
@@ -516,9 +554,10 @@ impl PgAppRepo {
                     r#"
                     SELECT publication_id, as_of, strategy_id, strategy_version,
                            cash_weight_ppm, targets_json, portfolio_reasons_json,
-                           data_manifest_sha256, target_snapshot_sha256, is_current,
+                           data_manifest_sha256, target_snapshot_sha256,
+                           signal_source, allowed_universe_sha256, is_current,
                            published_at
-                    FROM etf11_publications
+                    FROM strategy_publications
                     WHERE strategy_id = $1 AND as_of = $2
                     ORDER BY is_current DESC, published_at DESC, publication_id DESC
                     LIMIT 1
@@ -534,9 +573,10 @@ impl PgAppRepo {
                     r#"
                     SELECT publication_id, as_of, strategy_id, strategy_version,
                            cash_weight_ppm, targets_json, portfolio_reasons_json,
-                           data_manifest_sha256, target_snapshot_sha256, is_current,
+                           data_manifest_sha256, target_snapshot_sha256,
+                           signal_source, allowed_universe_sha256, is_current,
                            published_at
-                    FROM etf11_publications
+                    FROM strategy_publications
                     WHERE strategy_id = $1 AND is_current = TRUE
                     ORDER BY as_of DESC, published_at DESC, publication_id DESC
                     LIMIT 1
@@ -558,7 +598,7 @@ impl PgAppRepo {
         let rows = sqlx::query(
             r#"
             SELECT DISTINCT as_of
-            FROM etf11_publications
+            FROM strategy_publications
             WHERE strategy_id = $1
             ORDER BY as_of DESC
             LIMIT $2
@@ -574,10 +614,214 @@ impl PgAppRepo {
     }
 
     pub async fn latest_etf11_as_of(&self) -> Result<Option<NaiveDate>, DbError> {
-        let row = sqlx::query("SELECT MAX(as_of) AS latest_as_of FROM etf11_publications")
+        let row = sqlx::query("SELECT MAX(as_of) AS latest_as_of FROM strategy_publications")
             .fetch_one(&self.pool)
             .await?;
         Ok(row.try_get::<Option<NaiveDate>, _>("latest_as_of")?)
+    }
+
+    // -----------------------------------------------------------------
+    // 3b. Strategy platform catalog, registry, publications, calendar
+    // -----------------------------------------------------------------
+
+    pub async fn list_instrument_catalog(&self) -> Result<Vec<InstrumentCatalogRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT instrument_id, display_name, asset_class, tax_class, return_basis,
+                   data_source, is_active, created_at, updated_at
+            FROM instrument_catalog
+            ORDER BY instrument_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_instrument_catalog).collect()
+    }
+
+    pub async fn list_strategy_registry(&self) -> Result<Vec<StrategyRegistryRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT strategy_id, engine_kind, strategy_family, strategy_version,
+                   display_name_ko, display_name_en, status, rebalance_cadence,
+                   allowed_universe_json, allowed_universe_sha256,
+                   max_active_positions, max_single_weight_ppm, min_recommended_nav_krw,
+                   return_basis, params_json, created_at, updated_at
+            FROM strategy_registry
+            ORDER BY strategy_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_strategy_registry).collect()
+    }
+
+    pub async fn get_strategy_registry(
+        &self,
+        strategy_id: &str,
+    ) -> Result<Option<StrategyRegistryRow>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT strategy_id, engine_kind, strategy_family, strategy_version,
+                   display_name_ko, display_name_en, status, rebalance_cadence,
+                   allowed_universe_json, allowed_universe_sha256,
+                   max_active_positions, max_single_weight_ppm, min_recommended_nav_krw,
+                   return_basis, params_json, created_at, updated_at
+            FROM strategy_registry
+            WHERE strategy_id = $1
+            "#,
+        )
+        .bind(strategy_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(map_strategy_registry).transpose()
+    }
+
+    pub async fn upsert_strategy_registry(
+        &self,
+        entry: &NewStrategyRegistryRow,
+    ) -> Result<StrategyRegistryRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO strategy_registry (
+                strategy_id, engine_kind, strategy_family, strategy_version,
+                display_name_ko, display_name_en, status, rebalance_cadence,
+                allowed_universe_json, allowed_universe_sha256,
+                max_active_positions, max_single_weight_ppm, min_recommended_nav_krw,
+                return_basis, params_json
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            ON CONFLICT (strategy_id) DO UPDATE
+            SET engine_kind = EXCLUDED.engine_kind,
+                strategy_family = EXCLUDED.strategy_family,
+                strategy_version = EXCLUDED.strategy_version,
+                display_name_ko = EXCLUDED.display_name_ko,
+                display_name_en = EXCLUDED.display_name_en,
+                status = EXCLUDED.status,
+                rebalance_cadence = EXCLUDED.rebalance_cadence,
+                allowed_universe_json = EXCLUDED.allowed_universe_json,
+                allowed_universe_sha256 = EXCLUDED.allowed_universe_sha256,
+                max_active_positions = EXCLUDED.max_active_positions,
+                max_single_weight_ppm = EXCLUDED.max_single_weight_ppm,
+                min_recommended_nav_krw = EXCLUDED.min_recommended_nav_krw,
+                return_basis = EXCLUDED.return_basis,
+                params_json = EXCLUDED.params_json,
+                updated_at = now()
+            RETURNING strategy_id, engine_kind, strategy_family, strategy_version,
+                      display_name_ko, display_name_en, status, rebalance_cadence,
+                      allowed_universe_json, allowed_universe_sha256,
+                      max_active_positions, max_single_weight_ppm, min_recommended_nav_krw,
+                      return_basis, params_json, created_at, updated_at
+            "#,
+        )
+        .bind(&entry.strategy_id)
+        .bind(&entry.engine_kind)
+        .bind(&entry.strategy_family)
+        .bind(&entry.strategy_version)
+        .bind(&entry.display_name_ko)
+        .bind(&entry.display_name_en)
+        .bind(&entry.status)
+        .bind(&entry.rebalance_cadence)
+        .bind(&entry.allowed_universe_json)
+        .bind(&entry.allowed_universe_sha256)
+        .bind(entry.max_active_positions)
+        .bind(entry.max_single_weight_ppm)
+        .bind(entry.min_recommended_nav_krw)
+        .bind(&entry.return_basis)
+        .bind(&entry.params_json)
+        .fetch_one(&self.pool)
+        .await?;
+        map_strategy_registry(&row)
+    }
+
+    pub async fn get_strategy_publication_by_id(
+        &self,
+        publication_id: Uuid,
+    ) -> Result<Option<Etf11PublicationRow>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT publication_id, as_of, strategy_id, strategy_version,
+                   cash_weight_ppm, targets_json, portfolio_reasons_json,
+                   data_manifest_sha256, target_snapshot_sha256,
+                   signal_source, allowed_universe_sha256, is_current,
+                   published_at
+            FROM strategy_publications
+            WHERE publication_id = $1
+            "#,
+        )
+        .bind(publication_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(map_etf11_publication).transpose()
+    }
+
+    pub async fn latest_strategy_as_of(
+        &self,
+        strategy_id: &str,
+    ) -> Result<Option<NaiveDate>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT MAX(as_of) AS latest_as_of
+            FROM strategy_publications
+            WHERE strategy_id = $1
+            "#,
+        )
+        .bind(strategy_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get::<Option<NaiveDate>, _>("latest_as_of")?)
+    }
+
+    pub async fn list_recent_strategy_publications(
+        &self,
+        strategy_id: &str,
+        limit: i64,
+    ) -> Result<Vec<Etf11PublicationRow>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT publication_id, as_of, strategy_id, strategy_version,
+                   cash_weight_ppm, targets_json, portfolio_reasons_json,
+                   data_manifest_sha256, target_snapshot_sha256,
+                   signal_source, allowed_universe_sha256, is_current,
+                   published_at
+            FROM strategy_publications
+            WHERE strategy_id = $1
+            ORDER BY as_of DESC, published_at DESC, publication_id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(strategy_id)
+        .bind(non_negative_limit(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_etf11_publication).collect()
+    }
+
+    pub async fn is_open_trading_date(&self, date: NaiveDate) -> Result<Option<bool>, DbError> {
+        let row = sqlx::query("SELECT is_open FROM trading_calendar WHERE trading_date = $1")
+            .bind(date)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.as_ref()
+            .map(|row| row.try_get::<bool, _>("is_open"))
+            .transpose()
+            .map_err(DbError::from)
+    }
+
+    pub async fn previous_open_trading_date(
+        &self,
+        before: NaiveDate,
+    ) -> Result<Option<NaiveDate>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT MAX(trading_date) AS previous_date
+            FROM trading_calendar
+            WHERE is_open = TRUE AND trading_date < $1
+            "#,
+        )
+        .bind(before)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get::<Option<NaiveDate>, _>("previous_date")?)
     }
 
     // -----------------------------------------------------------------
@@ -918,7 +1162,9 @@ impl PgAppRepo {
                    min_dispersed_nav_krw, max_concentrated_positions,
                    max_account_nav_krw, max_single_order_krw,
                    max_daily_turnover_bps, max_daily_orders, max_reference_gap_bps,
-                   updated_at
+                   active_strategy_id, allowed_symbols_json, execution_mode,
+                   last_auto_propose_date, last_auto_propose_outcome,
+                   last_auto_propose_at, last_auto_propose_notified_at, updated_at
             FROM vts_control
             WHERE id = 1
             "#,
@@ -964,7 +1210,9 @@ impl PgAppRepo {
                       min_dispersed_nav_krw, max_concentrated_positions,
                       max_account_nav_krw, max_single_order_krw,
                       max_daily_turnover_bps, max_daily_orders, max_reference_gap_bps,
-                      updated_at
+                      active_strategy_id, allowed_symbols_json, execution_mode,
+                      last_auto_propose_date, last_auto_propose_outcome,
+                      last_auto_propose_at, last_auto_propose_notified_at, updated_at
             "#,
         )
         .bind(kill_switch)
@@ -981,6 +1229,107 @@ impl PgAppRepo {
         .await?
         .ok_or(DbError::NotFound)?;
         map_vts_control(&row)
+    }
+
+    /// Binds the active strategy, independent symbol whitelist, and execution
+    /// mode columns granted to `app` on `vts_control`.
+    pub async fn update_vts_control_binding(
+        &self,
+        active_strategy_id: &str,
+        allowed_symbols_json: &JsonValue,
+        execution_mode: &str,
+    ) -> Result<VtsControlRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE vts_control
+            SET active_strategy_id = $1,
+                allowed_symbols_json = $2,
+                execution_mode = $3,
+                updated_at = now()
+            WHERE id = 1
+            RETURNING id, kill_switch, account_fingerprint, price_mode, limit_buffer_bps,
+                      min_dispersed_nav_krw, max_concentrated_positions,
+                      max_account_nav_krw, max_single_order_krw,
+                      max_daily_turnover_bps, max_daily_orders, max_reference_gap_bps,
+                      active_strategy_id, allowed_symbols_json, execution_mode,
+                      last_auto_propose_date, last_auto_propose_outcome,
+                      last_auto_propose_at, last_auto_propose_notified_at, updated_at
+            "#,
+        )
+        .bind(active_strategy_id)
+        .bind(allowed_symbols_json)
+        .bind(execution_mode)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_vts_control(&row)
+    }
+
+    /// Records the latest `auto-propose` outcome columns granted to `app`.
+    pub async fn record_vts_auto_propose_outcome(
+        &self,
+        date: NaiveDate,
+        outcome: &str,
+        at: DateTime<Utc>,
+    ) -> Result<VtsControlRow, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE vts_control
+            SET last_auto_propose_date = $1,
+                last_auto_propose_outcome = $2,
+                last_auto_propose_at = $3,
+                updated_at = now()
+            WHERE id = 1
+            RETURNING id, kill_switch, account_fingerprint, price_mode, limit_buffer_bps,
+                      min_dispersed_nav_krw, max_concentrated_positions,
+                      max_account_nav_krw, max_single_order_krw,
+                      max_daily_turnover_bps, max_daily_orders, max_reference_gap_bps,
+                      active_strategy_id, allowed_symbols_json, execution_mode,
+                      last_auto_propose_date, last_auto_propose_outcome,
+                      last_auto_propose_at, last_auto_propose_notified_at, updated_at
+            "#,
+        )
+        .bind(date)
+        .bind(outcome)
+        .bind(at)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(DbError::NotFound)?;
+        map_vts_control(&row)
+    }
+
+    pub async fn has_active_vts_intent(&self) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM vts_order_intents
+                WHERE status IN ('CLAIMED', 'SELLING', 'BUYING', 'UNKNOWN_LOCKED')
+            ) AS active
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get::<bool, _>("active")?)
+    }
+
+    pub async fn has_non_cancelled_vts_intent_for_date(
+        &self,
+        execution_date: NaiveDate,
+    ) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM vts_order_intents
+                WHERE execution_date = $1 AND status <> 'CANCELLED'
+            ) AS present
+            "#,
+        )
+        .bind(execution_date)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get::<bool, _>("present")?)
     }
 
     pub async fn get_latest_vts_account_snapshot(
@@ -1000,9 +1349,8 @@ impl PgAppRepo {
         row.as_ref().map(map_vts_account_snapshot).transpose()
     }
 
-    /// Inserts exactly the 10 `vts_order_intents` columns granted to `app`.
-    /// `status` and `cancel_requested` rely on their DB defaults
-    /// (`APPROVED`, `FALSE`).
+    /// Inserts a `vts_order_intents` row using the default metadata
+    /// (`RULE_ENGINE`, `MANUAL_OTP`, no allowed-universe hash).
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_vts_order_intent(
         &self,
@@ -1017,16 +1365,56 @@ impl PgAppRepo {
         limit_buffer_bps: i32,
         approved_at: DateTime<Utc>,
     ) -> Result<VtsOrderIntentRow, DbError> {
+        self.insert_vts_order_intent_with_metadata(
+            intent_id,
+            publication_id,
+            strategy_id,
+            as_of,
+            execution_date,
+            target_snapshot_sha256,
+            targets_json,
+            price_mode,
+            limit_buffer_bps,
+            approved_at,
+            "RULE_ENGINE",
+            "MANUAL_OTP",
+            None,
+        )
+        .await
+    }
+
+    /// Inserts `vts_order_intents` columns granted to `app`, including signal
+    /// source, approval mode, and optional allowed-universe hash.
+    /// `status` and `cancel_requested` rely on their DB defaults
+    /// (`APPROVED`, `FALSE`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_vts_order_intent_with_metadata(
+        &self,
+        intent_id: Uuid,
+        publication_id: Uuid,
+        strategy_id: &str,
+        as_of: NaiveDate,
+        execution_date: NaiveDate,
+        target_snapshot_sha256: &str,
+        targets_json: &JsonValue,
+        price_mode: &str,
+        limit_buffer_bps: i32,
+        approved_at: DateTime<Utc>,
+        signal_source: &str,
+        approval_mode: &str,
+        allowed_universe_sha256: Option<&str>,
+    ) -> Result<VtsOrderIntentRow, DbError> {
         let row = sqlx::query(
             r#"
             INSERT INTO vts_order_intents (
                 intent_id, publication_id, strategy_id, as_of, execution_date,
                 target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps,
-                approved_at
+                approved_at, signal_source, approval_mode, allowed_universe_sha256
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             RETURNING intent_id, publication_id, strategy_id, as_of, execution_date,
                       target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps,
+                      signal_source, approval_mode, allowed_universe_sha256,
                       status, cancel_requested, approved_at, claimed_at, completed_at,
                       error_code
             "#,
@@ -1041,6 +1429,9 @@ impl PgAppRepo {
         .bind(price_mode)
         .bind(limit_buffer_bps)
         .bind(approved_at)
+        .bind(signal_source)
+        .bind(approval_mode)
+        .bind(allowed_universe_sha256)
         .fetch_one(&self.pool)
         .await?;
         map_vts_order_intent(&row)
@@ -1070,6 +1461,7 @@ impl PgAppRepo {
             r#"
             SELECT intent_id, publication_id, strategy_id, as_of, execution_date,
                    target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps,
+                   signal_source, approval_mode, allowed_universe_sha256,
                    status, cancel_requested, approved_at, claimed_at, completed_at,
                    error_code
             FROM vts_order_intents
@@ -1186,9 +1578,13 @@ pub struct Etf11PublicationRow {
     pub portfolio_reasons_json: JsonValue,
     pub data_manifest_sha256: String,
     pub target_snapshot_sha256: String,
+    pub signal_source: String,
+    pub allowed_universe_sha256: Option<String>,
     pub is_current: bool,
     pub published_at: DateTime<Utc>,
 }
+
+pub type StrategyPublicationRow = Etf11PublicationRow;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewEtf11Publication {
@@ -1200,6 +1596,63 @@ pub struct NewEtf11Publication {
     pub portfolio_reasons_json: JsonValue,
     pub data_manifest_sha256: String,
     pub target_snapshot_sha256: String,
+    pub signal_source: String,
+    pub allowed_universe_sha256: Option<String>,
+}
+
+pub type NewStrategyPublication = NewEtf11Publication;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstrumentCatalogRow {
+    pub instrument_id: String,
+    pub display_name: String,
+    pub asset_class: String,
+    pub tax_class: String,
+    pub return_basis: String,
+    pub data_source: String,
+    pub is_active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyRegistryRow {
+    pub strategy_id: String,
+    pub engine_kind: String,
+    pub strategy_family: String,
+    pub strategy_version: String,
+    pub display_name_ko: String,
+    pub display_name_en: String,
+    pub status: String,
+    pub rebalance_cadence: String,
+    pub allowed_universe_json: JsonValue,
+    pub allowed_universe_sha256: String,
+    pub max_active_positions: i32,
+    pub max_single_weight_ppm: i32,
+    pub min_recommended_nav_krw: i64,
+    pub return_basis: String,
+    pub params_json: JsonValue,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewStrategyRegistryRow {
+    pub strategy_id: String,
+    pub engine_kind: String,
+    pub strategy_family: String,
+    pub strategy_version: String,
+    pub display_name_ko: String,
+    pub display_name_en: String,
+    pub status: String,
+    pub rebalance_cadence: String,
+    pub allowed_universe_json: JsonValue,
+    pub allowed_universe_sha256: String,
+    pub max_active_positions: i32,
+    pub max_single_weight_ppm: i32,
+    pub min_recommended_nav_krw: i64,
+    pub return_basis: String,
+    pub params_json: JsonValue,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1257,6 +1710,13 @@ pub struct VtsControlRow {
     pub max_daily_turnover_bps: Option<i32>,
     pub max_daily_orders: Option<i32>,
     pub max_reference_gap_bps: Option<i32>,
+    pub active_strategy_id: String,
+    pub allowed_symbols_json: JsonValue,
+    pub execution_mode: String,
+    pub last_auto_propose_date: Option<NaiveDate>,
+    pub last_auto_propose_outcome: Option<String>,
+    pub last_auto_propose_at: Option<DateTime<Utc>>,
+    pub last_auto_propose_notified_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -1276,6 +1736,9 @@ pub struct VtsOrderIntentRow {
     pub intent_id: Uuid,
     pub publication_id: Uuid,
     pub strategy_id: String,
+    pub signal_source: String,
+    pub approval_mode: String,
+    pub allowed_universe_sha256: Option<String>,
     pub as_of: NaiveDate,
     pub execution_date: NaiveDate,
     pub target_snapshot_sha256: String,
@@ -1410,6 +1873,42 @@ fn map_backup_run(row: &PgRow) -> Result<BackupRunRow, DbError> {
     })
 }
 
+fn map_instrument_catalog(row: &PgRow) -> Result<InstrumentCatalogRow, DbError> {
+    Ok(InstrumentCatalogRow {
+        instrument_id: row.try_get("instrument_id")?,
+        display_name: row.try_get("display_name")?,
+        asset_class: row.try_get("asset_class")?,
+        tax_class: row.try_get("tax_class")?,
+        return_basis: row.try_get("return_basis")?,
+        data_source: row.try_get("data_source")?,
+        is_active: row.try_get("is_active")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn map_strategy_registry(row: &PgRow) -> Result<StrategyRegistryRow, DbError> {
+    Ok(StrategyRegistryRow {
+        strategy_id: row.try_get("strategy_id")?,
+        engine_kind: row.try_get("engine_kind")?,
+        strategy_family: row.try_get("strategy_family")?,
+        strategy_version: row.try_get("strategy_version")?,
+        display_name_ko: row.try_get("display_name_ko")?,
+        display_name_en: row.try_get("display_name_en")?,
+        status: row.try_get("status")?,
+        rebalance_cadence: row.try_get("rebalance_cadence")?,
+        allowed_universe_json: row.try_get("allowed_universe_json")?,
+        allowed_universe_sha256: row.try_get("allowed_universe_sha256")?,
+        max_active_positions: row.try_get("max_active_positions")?,
+        max_single_weight_ppm: row.try_get("max_single_weight_ppm")?,
+        min_recommended_nav_krw: row.try_get("min_recommended_nav_krw")?,
+        return_basis: row.try_get("return_basis")?,
+        params_json: row.try_get("params_json")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
 fn map_etf11_publication(row: &PgRow) -> Result<Etf11PublicationRow, DbError> {
     Ok(Etf11PublicationRow {
         publication_id: row.try_get("publication_id")?,
@@ -1421,6 +1920,8 @@ fn map_etf11_publication(row: &PgRow) -> Result<Etf11PublicationRow, DbError> {
         portfolio_reasons_json: row.try_get("portfolio_reasons_json")?,
         data_manifest_sha256: row.try_get("data_manifest_sha256")?,
         target_snapshot_sha256: row.try_get("target_snapshot_sha256")?,
+        signal_source: row.try_get("signal_source")?,
+        allowed_universe_sha256: row.try_get("allowed_universe_sha256")?,
         is_current: row.try_get("is_current")?,
         published_at: row.try_get("published_at")?,
     })
@@ -1484,6 +1985,13 @@ fn map_vts_control(row: &PgRow) -> Result<VtsControlRow, DbError> {
         max_daily_turnover_bps: row.try_get("max_daily_turnover_bps")?,
         max_daily_orders: row.try_get("max_daily_orders")?,
         max_reference_gap_bps: row.try_get("max_reference_gap_bps")?,
+        active_strategy_id: row.try_get("active_strategy_id")?,
+        allowed_symbols_json: row.try_get("allowed_symbols_json")?,
+        execution_mode: row.try_get("execution_mode")?,
+        last_auto_propose_date: row.try_get("last_auto_propose_date")?,
+        last_auto_propose_outcome: row.try_get("last_auto_propose_outcome")?,
+        last_auto_propose_at: row.try_get("last_auto_propose_at")?,
+        last_auto_propose_notified_at: row.try_get("last_auto_propose_notified_at")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -1505,6 +2013,9 @@ fn map_vts_order_intent(row: &PgRow) -> Result<VtsOrderIntentRow, DbError> {
         intent_id: row.try_get("intent_id")?,
         publication_id: row.try_get("publication_id")?,
         strategy_id: row.try_get("strategy_id")?,
+        signal_source: row.try_get("signal_source")?,
+        approval_mode: row.try_get("approval_mode")?,
+        allowed_universe_sha256: row.try_get("allowed_universe_sha256")?,
         as_of: row.try_get("as_of")?,
         execution_date: row.try_get("execution_date")?,
         target_snapshot_sha256: row.try_get("target_snapshot_sha256")?,
@@ -1589,6 +2100,115 @@ mod tests {
             assert!(
                 INIT_SCHEMA_SQL.contains(grant),
                 "missing role grant fragment: {grant}"
+            );
+        }
+    }
+
+    #[test]
+    fn strategy_platform_schema_contains_tables_seeds_and_grants() {
+        assert_eq!(
+            STRATEGY_PLATFORM_SCHEMA_SQL
+                .lines()
+                .filter(|line| line.starts_with("CREATE TABLE "))
+                .count(),
+            3
+        );
+        for table in [
+            "schema_migrations",
+            "instrument_catalog",
+            "strategy_registry",
+        ] {
+            assert!(
+                STRATEGY_PLATFORM_SCHEMA_SQL
+                    .lines()
+                    .any(|line| { line.starts_with("CREATE TABLE ") && line.contains(table) }),
+                "missing table declaration: {table}"
+            );
+        }
+
+        for instrument in [
+            "069500.KRX",
+            "102110.KRX",
+            "114260.KRX",
+            "132030.KRX",
+            "133690.KRX",
+            "143850.KRX",
+            "148070.KRX",
+            "153130.KRX",
+            "192090.KRX",
+            "195930.KRX",
+            "229200.KRX",
+        ] {
+            assert!(
+                STRATEGY_PLATFORM_SCHEMA_SQL
+                    .lines()
+                    .any(|line| line.trim().starts_with(&format!("('{instrument}',"))),
+                "missing instrument seed: {instrument}"
+            );
+        }
+
+        for strategy in [
+            "buy_and_hold",
+            "inverse_volatility",
+            "trend_following",
+            "relative_momentum",
+            "dual_momentum",
+            "equal_weight",
+        ] {
+            assert!(
+                STRATEGY_PLATFORM_SCHEMA_SQL
+                    .lines()
+                    .any(|line| line.trim().starts_with(&format!("'{strategy}',"))),
+                "missing strategy seed: {strategy}"
+            );
+        }
+
+        let normalized = STRATEGY_PLATFORM_SCHEMA_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for required in [
+            "ALTER TABLE etf11_publications RENAME TO strategy_publications;",
+            "ADD CONSTRAINT fk_strategy_publications_registry FOREIGN KEY (strategy_id) REFERENCES strategy_registry (strategy_id);",
+            "REVOKE ALL ON schema_migrations, instrument_catalog, strategy_registry FROM PUBLIC;",
+            "GRANT SELECT ON schema_migrations TO app;",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON instrument_catalog, strategy_registry, strategy_publications TO app;",
+            "GRANT UPDATE ( active_strategy_id, allowed_symbols_json, execution_mode, last_auto_propose_date, last_auto_propose_outcome, last_auto_propose_at ) ON vts_control TO app;",
+            "GRANT INSERT ( signal_source, approval_mode, allowed_universe_sha256 ) ON vts_order_intents TO app;",
+            "GRANT UPDATE (last_auto_propose_notified_at) ON vts_control TO vts_executor;",
+        ] {
+            assert!(
+                normalized.contains(required),
+                "missing schema statement: {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn strategy_platform_schema_does_not_grant_vts_executor_platform_access() {
+        let executor_grants = STRATEGY_PLATFORM_SCHEMA_SQL
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("TO vts_executor"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            executor_grants,
+            vec!["GRANT UPDATE (last_auto_propose_notified_at) ON vts_control TO vts_executor;"]
+        );
+
+        for forbidden in [
+            "allowed_symbols_json",
+            "active_strategy_id",
+            "execution_mode",
+            "kill_switch",
+            "strategy_registry",
+            "strategy_publications",
+            "instrument_catalog",
+            "schema_migrations",
+        ] {
+            assert!(
+                !executor_grants.iter().any(|line| line.contains(forbidden)),
+                "vts_executor must not be granted {forbidden}"
             );
         }
     }

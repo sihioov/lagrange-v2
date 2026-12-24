@@ -41,7 +41,6 @@ use lagrange_store::parquet::{ReadOnlyDataRoot, StoreError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue, json};
-use sqlx::Row as _;
 use uuid::Uuid;
 
 use crate::auth::{self, OwnerAuthConfig};
@@ -355,34 +354,7 @@ impl ApiStore for PgAppRepo {
         &self,
         publication_id: Uuid,
     ) -> Result<Option<Etf11PublicationRow>, DbError> {
-        let row = sqlx::query(
-            r#"
-            SELECT publication_id, as_of, strategy_id, strategy_version, cash_weight_ppm,
-                   targets_json, portfolio_reasons_json, data_manifest_sha256,
-                   target_snapshot_sha256, is_current, published_at
-            FROM etf11_publications
-            WHERE publication_id = $1
-            "#,
-        )
-        .bind(publication_id)
-        .fetch_optional(self.pool())
-        .await?;
-        match row {
-            Some(row) => Ok(Some(Etf11PublicationRow {
-                publication_id: row.try_get("publication_id")?,
-                as_of: row.try_get("as_of")?,
-                strategy_id: row.try_get("strategy_id")?,
-                strategy_version: row.try_get("strategy_version")?,
-                cash_weight_ppm: row.try_get("cash_weight_ppm")?,
-                targets_json: row.try_get("targets_json")?,
-                portfolio_reasons_json: row.try_get("portfolio_reasons_json")?,
-                data_manifest_sha256: row.try_get("data_manifest_sha256")?,
-                target_snapshot_sha256: row.try_get("target_snapshot_sha256")?,
-                is_current: row.try_get("is_current")?,
-                published_at: row.try_get("published_at")?,
-            })),
-            None => Ok(None),
-        }
+        PgAppRepo::get_strategy_publication_by_id(self, publication_id).await
     }
 
     async fn list_etf11_available_dates(
@@ -3025,6 +2997,13 @@ mod tests {
                         max_daily_turnover_bps: None,
                         max_daily_orders: None,
                         max_reference_gap_bps: None,
+                        active_strategy_id: "relative_momentum".to_owned(),
+                        allowed_symbols_json: json!(KR_ETF_CORE_INSTRUMENTS),
+                        execution_mode: "MANUAL_OTP".to_owned(),
+                        last_auto_propose_date: None,
+                        last_auto_propose_outcome: None,
+                        last_auto_propose_at: None,
+                        last_auto_propose_notified_at: None,
                         updated_at: now,
                     },
                     vts_snapshot: None,
@@ -3507,6 +3486,9 @@ mod tests {
                 intent_id,
                 publication_id,
                 strategy_id: strategy_id.to_owned(),
+                signal_source: "RULE_ENGINE".to_owned(),
+                approval_mode: "MANUAL_OTP".to_owned(),
+                allowed_universe_sha256: None,
                 as_of,
                 execution_date,
                 target_snapshot_sha256: target_snapshot_sha256.to_owned(),
@@ -3674,6 +3656,8 @@ mod tests {
             portfolio_reasons_json: json!([]),
             data_manifest_sha256: format!("sha256:{}", "0".repeat(64)),
             target_snapshot_sha256: format!("sha256:{}", "1".repeat(64)),
+            signal_source: "RULE_ENGINE".to_owned(),
+            allowed_universe_sha256: Some(format!("sha256:{}", "2".repeat(64))),
             is_current: true,
             published_at: Utc::now(),
         });

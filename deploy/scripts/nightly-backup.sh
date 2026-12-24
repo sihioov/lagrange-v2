@@ -3,7 +3,7 @@
 #
 # Tier 1: encrypted `pg_dump -Fc` of lagrange_v2 with SHA-256 checksum and a
 #         disposable `--network none` PostgreSQL 18.4 restore verification that
-#         checks all 14 tables exist.
+#         checks all 17 tables exist.
 # Tier 2: hardlink-based rsync mirror of /var/lib/lagrange/data with an atomic
 #         `latest` symlink swap and `lagrange-collector verify-manifest` check.
 #
@@ -232,7 +232,7 @@ gosu postgres psql -h /tmp/pgsock -U postgres -d verify -X -q -v ON_ERROR_STOP=1
     -c "CREATE ROLE migrator; CREATE ROLE app; CREATE ROLE vts_executor;" </dev/null >/dev/null
 gosu postgres pg_restore -h /tmp/pgsock -U postgres -d verify \
     --no-owner --exit-on-error < /dev/stdin
-tables="owner_auth_state owner_sessions audit_events trading_calendar collector_runs backup_runs etf11_publications stock_universe stock_signal_snapshots live_journal_entries vts_control vts_account_snapshots vts_order_intents vts_order_legs"
+tables="owner_auth_state owner_sessions audit_events trading_calendar collector_runs backup_runs schema_migrations instrument_catalog strategy_registry strategy_publications stock_universe stock_signal_snapshots live_journal_entries vts_control vts_account_snapshots vts_order_intents vts_order_legs"
 for t in $tables; do
     exists="$(gosu postgres psql -h /tmp/pgsock -U postgres -d verify -X -q -At </dev/null \
         -c "SELECT to_regclass('public.$t') IS NOT NULL")"
@@ -243,12 +243,12 @@ for t in $tables; do
 done
 count="$(gosu postgres psql -h /tmp/pgsock -U postgres -d verify -X -q -At </dev/null \
     -c "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")"
-if [ "$count" -ne 14 ]; then
-    echo "expected 14 tables, found $count" >&2
+if [ "$count" -ne 17 ]; then
+    echo "expected 17 tables, found $count" >&2
     exit 1
 fi
 gosu postgres psql -h /tmp/pgsock -U postgres -d verify -X -q -At </dev/null \
-    -c "SELECT count(*) FROM etf11_publications; SELECT count(*) FROM stock_universe; SELECT count(*) FROM vts_order_intents;" >/dev/null
+    -c "SELECT count(*) FROM strategy_publications; SELECT count(*) FROM stock_universe; SELECT count(*) FROM vts_order_intents;" >/dev/null
 EOS
 
 openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
