@@ -28,6 +28,9 @@ pub const INIT_SCHEMA_SQL: &str = include_str!("../migrations/0001_init.sql");
 pub const STRATEGY_PLATFORM_SCHEMA_SQL: &str =
     include_str!("../migrations/0002_strategy_platform.sql");
 
+/// Global DAA ETF pack A seeds and display-name fixes, applied after `0002`.
+pub const GLOBAL_DAA_PACK_SCHEMA_SQL: &str = include_str!("../migrations/0003_global_daa_pack.sql");
+
 /// Transaction-scoped advisory lock key serializing active stock registrations.
 const STOCK_UNIVERSE_LOCK_KEY: i64 = 0x4c41_4752_5354_4b32;
 
@@ -67,9 +70,17 @@ pub async fn apply_strategy_platform_migration(pool: &PgPool) -> Result<(), DbEr
     Ok(())
 }
 
-/// Applies both migrations sequentially on a fresh database. Safe to re-run
-/// when the base schema or platform migration is already present. Each
-/// migration and its `schema_migrations` record commit in one transaction.
+/// Applies `0003_global_daa_pack.sql` as the `migrator` role.
+pub async fn apply_global_daa_pack_migration(pool: &PgPool) -> Result<(), DbError> {
+    sqlx::raw_sql(GLOBAL_DAA_PACK_SCHEMA_SQL)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Applies all migrations sequentially on a fresh database. Safe to re-run
+/// when any migration is already present. Each migration and its
+/// `schema_migrations` record commit in one transaction.
 pub async fn apply_all_migrations(pool: &PgPool) -> Result<(), DbError> {
     sqlx::query(
         r#"
@@ -85,6 +96,7 @@ pub async fn apply_all_migrations(pool: &PgPool) -> Result<(), DbError> {
     for (version, migration_sql) in [
         ("0001_init", INIT_SCHEMA_SQL),
         ("0002_strategy_platform", STRATEGY_PLATFORM_SCHEMA_SQL),
+        ("0003_global_daa_pack", GLOBAL_DAA_PACK_SCHEMA_SQL),
     ] {
         let applied: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)",
@@ -2091,6 +2103,8 @@ fn map_vts_order_leg_public(row: &PgRow) -> Result<VtsOrderLegPublicRow, DbError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lagrange_core::global_daa::global_daa_strategy_definitions;
+    use sha2::{Digest, Sha256};
 
     const EXPECTED_TABLES: [&str; 14] = [
         "owner_auth_state",
@@ -2251,6 +2265,128 @@ mod tests {
                 "vts_executor must not be granted {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn global_daa_pack_schema_does_not_self_record_migration_version() {
+        let normalized = GLOBAL_DAA_PACK_SCHEMA_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !normalized.contains("INSERT INTO schema_migrations"),
+            "0003_global_daa_pack.sql must not self-record migration versions"
+        );
+    }
+
+    #[test]
+    fn global_daa_pack_schema_fixes_names_and_seeds_four_global_etfs() {
+        let normalized = GLOBAL_DAA_PACK_SCHEMA_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (instrument, display_name) in [
+            ("114260.KRX", "KODEX 국고채3년"),
+            ("143850.KRX", "TIGER 미국S&P500선물(H)"),
+            ("195930.KRX", "TIGER 유로스탁스50(합성 H)"),
+        ] {
+            let expected = format!(
+                "UPDATE instrument_catalog SET display_name = '{display_name}', updated_at = now() WHERE instrument_id = '{instrument}';"
+            );
+            assert!(
+                normalized.contains(&expected),
+                "missing display-name fix: {instrument}"
+            );
+        }
+        for (instrument, display_name, asset_class) in [
+            ("195980.KRX", "PLUS 신흥국MSCI(합성 H)", "GLOBAL_EQUITY_ETF"),
+            ("261240.KRX", "KODEX 미국달러선물", "FX_ETF"),
+            ("305080.KRX", "TIGER 미국채10년선물", "BOND_ETF"),
+            ("304660.KRX", "KODEX 미국30년국채울트라선물(H)", "BOND_ETF"),
+        ] {
+            let expected = format!(
+                "('{instrument}', '{display_name}', '{asset_class}', 'TAXABLE_NON_EQUITY_ETF', 'PRICE_RETURN_ONLY', 'KIS_READ_DAILY_KSD')"
+            );
+            assert!(
+                normalized.contains(&expected),
+                "missing instrument seed: {instrument}"
+            );
+        }
+        assert!(normalized.contains("ON CONFLICT (instrument_id) DO NOTHING;"));
+    }
+
+    #[test]
+    fn global_daa_pack_schema_seeds_five_strategies_with_core_hashes() {
+        let normalized = GLOBAL_DAA_PACK_SCHEMA_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let definitions = global_daa_strategy_definitions();
+        assert_eq!(definitions.len(), 5);
+        for definition in &definitions {
+            let mut symbols = definition
+                .allowed_universe
+                .iter()
+                .map(|instrument| instrument.canonical())
+                .collect::<Vec<_>>();
+            symbols.sort();
+            symbols.dedup();
+            let universe_json = serde_json::to_string(&symbols).expect("canonical JSON");
+            let digest = Sha256::digest(universe_json.as_bytes());
+            let computed_hash = format!(
+                "sha256:{}",
+                digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            );
+            assert_eq!(
+                computed_hash,
+                definition.allowed_universe_sha256().as_str(),
+                "core canonical hash drifted for {}",
+                definition.strategy_id
+            );
+            let expected_row = format!(
+                "'{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{universe_json}'::jsonb, 'sha256:' || encode(sha256(convert_to('{universe_json}', 'UTF8')), 'hex'), {}, {}, {}, '{}', '{{}}'::jsonb",
+                definition.strategy_id,
+                definition.engine_kind.as_str(),
+                definition.strategy_family.as_str(),
+                definition.strategy_version,
+                definition.display_name_ko,
+                definition.display_name_en,
+                definition.status.as_str(),
+                definition.rebalance_cadence.as_str(),
+                definition.max_active_positions,
+                definition.max_single_weight_ppm,
+                definition.min_recommended_nav_krw,
+                definition.return_basis.as_str(),
+            );
+            assert!(
+                normalized.contains(&expected_row),
+                "strategy seed mismatch for {}: {expected_row}",
+                definition.strategy_id
+            );
+        }
+        assert!(normalized.contains("ON CONFLICT (strategy_id) DO NOTHING;"));
+    }
+
+    #[test]
+    fn global_daa_pack_schema_grants_nothing_to_vts_executor() {
+        let executor_grants = GLOBAL_DAA_PACK_SCHEMA_SQL
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("TO vts_executor"))
+            .collect::<Vec<_>>();
+        assert!(
+            executor_grants.is_empty(),
+            "0003_global_daa_pack.sql must not grant anything to vts_executor: {executor_grants:?}"
+        );
+        assert!(
+            !GLOBAL_DAA_PACK_SCHEMA_SQL
+                .lines()
+                .any(|line| line.trim_start().to_ascii_uppercase().starts_with("GRANT ")),
+            "0003_global_daa_pack.sql must not add new grants"
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! `lagrange-collector`: one-shot idempotent EOD catch-up collector.
 
 pub mod auto_propose;
+pub mod backfill;
 pub mod catchup;
 pub mod external_signal;
 pub mod kis_read;
@@ -19,6 +20,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use thiserror::Error;
 
 use crate::auto_propose::{AutoProposeTarget, run_auto_propose};
+use crate::backfill::{BackfillRequest, run_backfill_etf};
 use crate::catchup::{
     CatchUpRequest, CatchUpScope, compute_etf11_publications_from_root, run_catchup,
     run_correct_generation,
@@ -49,6 +51,15 @@ enum Command {
         symbol: String,
         #[arg(long)]
         as_of: Option<TradingDate>,
+    },
+    #[command(name = "backfill-etf")]
+    BackfillEtf {
+        #[arg(long)]
+        symbol: String,
+        #[arg(long)]
+        from: TradingDate,
+        #[arg(long)]
+        to: Option<TradingDate>,
     },
     #[command(name = "verify-manifest")]
     VerifyManifest {
@@ -224,6 +235,33 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 updated.generation,
                 updated.state,
                 updated.isolated_from_signals
+            );
+            Ok(())
+        }
+        Command::BackfillEtf { symbol, from, to } => {
+            let app_key = read_secret_from_env("KIS_READ_APP_KEY_FILE")?;
+            let app_secret = read_secret_from_env("KIS_READ_APP_SECRET_FILE")?;
+            let transport = ReqwestTransport::new().map_err(|_| CliError::Transport)?;
+            let client = KisReadClient::new(transport, app_key, app_secret);
+            let repo = connect_repo().await?;
+            let root = WritableDataRoot::open(data_root())?;
+            let summary = run_backfill_etf(
+                &root,
+                &repo,
+                &client,
+                BackfillRequest::new(symbol, from, to),
+                Utc::now(),
+            )
+            .await?;
+            println!(
+                "backfill-etf symbol={} from={} to={} years_fetched={} years_skipped={} rows_written={} kis_get_count={}",
+                summary.symbol,
+                summary.from,
+                summary.to,
+                summary.years_fetched,
+                summary.years_skipped,
+                summary.rows_written,
+                summary.kis_get_count
             );
             Ok(())
         }

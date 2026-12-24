@@ -81,7 +81,7 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - name: Verify 0001_init.sql, 0002_strategy_platform.sql, and 3-role least-privilege boundaries
+      - name: Verify 0001_init.sql, 0002_strategy_platform.sql, 0003_global_daa_pack.sql, and 3-role least-privilege boundaries
         run: |
           set -euo pipefail
           PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -v ON_ERROR_STOP=1 -U postgres -d lagrange_v2 <<'SQL'
@@ -95,9 +95,17 @@ jobs:
             -f crates/lagrange-store/migrations/0001_init.sql
           PGHOST=127.0.0.1 PGPASSWORD=migrator_pw psql --single-transaction -v ON_ERROR_STOP=1 -U migrator -d lagrange_v2 \
             -f crates/lagrange-store/migrations/0002_strategy_platform.sql
+          PGHOST=127.0.0.1 PGPASSWORD=migrator_pw psql --single-transaction -v ON_ERROR_STOP=1 -U migrator -d lagrange_v2 \
+            -f crates/lagrange-store/migrations/0003_global_daa_pack.sql
 
           TABLE_COUNT=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'" -U postgres -d lagrange_v2)
           [ "$TABLE_COUNT" -eq 17 ]
+          INSTRUMENT_COUNT=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT count(*) FROM instrument_catalog" -U postgres -d lagrange_v2)
+          [ "$INSTRUMENT_COUNT" -eq 15 ]
+          STRATEGY_COUNT=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT count(*) FROM strategy_registry" -U postgres -d lagrange_v2)
+          [ "$STRATEGY_COUNT" -eq 11 ]
+          DISPLAY_NAME=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT display_name FROM instrument_catalog WHERE instrument_id = '114260.KRX'" -U postgres -d lagrange_v2)
+          [ "$DISPLAY_NAME" = "KODEX 국고채3년" ]
 
           PGHOST=127.0.0.1 PGPASSWORD=app_pw psql -v ON_ERROR_STOP=1 -U app -d lagrange_v2 <<'SQL'
           INSERT INTO audit_events (category, action, outcome) VALUES ('AUTH', 'LOGIN_OK', 'OK');

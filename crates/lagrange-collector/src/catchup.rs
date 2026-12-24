@@ -71,6 +71,8 @@ pub enum CatchupError {
     OverlapChanged { symbol: String, date: TradingDate },
     #[error("missing required data: {0}")]
     MissingData(&'static str),
+    #[error("invalid input: {0}")]
+    InvalidInput(&'static str),
     #[error("serialization error")]
     Serialization,
     #[error("arithmetic overflow")]
@@ -469,6 +471,21 @@ fn kst_time(now_utc: DateTime<Utc>) -> DateTime<FixedOffset> {
     now_utc.with_timezone(&offset)
 }
 
+/// Fail-closed guard for `catch-up`: an active collectible strategy universe
+/// must already have curated history from `backfill-etf` before any one-day
+/// incremental fetch or publication is allowed to run.
+pub(crate) fn ensure_initial_backfill_present(
+    root: &ReadOnlyDataRoot,
+    universe: &BTreeSet<InstrumentId>,
+) -> Result<(), CatchupError> {
+    for instrument in universe {
+        if load_latest_curated_rows(root, instrument)?.is_empty() {
+            return Err(CatchupError::MissingData("initial_backfill_required"));
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_catchup<T: HttpTransport>(
     root: &WritableDataRoot,
     repo: &PgAppRepo,
@@ -615,6 +632,8 @@ async fn run_etf11_phase<T: HttpTransport>(
             universe.insert(InstrumentId::parse(symbol)?);
         }
     }
+
+    ensure_initial_backfill_present(&root.as_read_only(), &universe)?;
 
     let mut need_fetch = Vec::new();
     for instrument in &universe {
@@ -1100,6 +1119,7 @@ fn error_code(error: &CatchupError) -> &'static str {
         CatchupError::DuplicateBarDate => "DUPLICATE_BAR_DATE",
         CatchupError::OverlapChanged { .. } => OVERLAP_CHANGED_CODE,
         CatchupError::MissingData(_) => "MISSING_DATA",
+        CatchupError::InvalidInput(_) => "INVALID_INPUT",
         CatchupError::Serialization => "SERIALIZATION_FAILED",
         CatchupError::Arithmetic => "ARITHMETIC_OVERFLOW",
         CatchupError::Io(_) => "IO_FAILED",
@@ -1872,6 +1892,27 @@ mod tests {
             .find(|item| item["instrument_id"].as_str() == Some("069500.KRX"))
             .expect("benchmark");
         assert_eq!(target_069500["target_weight_ppm"].as_u64(), Some(1_000_000));
+    }
+
+    #[test]
+    fn catchup_rejects_unbackfilled_active_strategy_symbol() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = WritableDataRoot::open(dir.path()).expect("open");
+        let populated = instrument("069500.KRX");
+        let unbackfilled = instrument("305080.KRX");
+        let rows = vec![curated_row(&populated, date(2024, 1, 2), "100.0000", 1_000)];
+        writer
+            .write_bars_partition("kr", &populated, 2024, 1, &rows)
+            .expect("write");
+        let mut universe = BTreeSet::new();
+        universe.insert(populated);
+        universe.insert(unbackfilled);
+        let error = ensure_initial_backfill_present(&writer.as_read_only(), &universe)
+            .expect_err("unbackfilled symbol must fail closed");
+        assert!(matches!(
+            error,
+            CatchupError::MissingData("initial_backfill_required")
+        ));
     }
 
     #[test]
