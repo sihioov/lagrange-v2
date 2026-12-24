@@ -270,7 +270,7 @@ pub struct StrategyDefinition {
 1. **컴파일 타임 격리.** 워크스페이스 6번째 크레이트 `crates/kis-live-executor`에 실전 호스트 `https://openapi.koreainvestment.com:9443`과 5개 `TTTC*` 채널(`TTTC8434R`, `TTTC8908R`, `TTTC0081R`, `TTTC0012U`, `TTTC0011U`)만 닫힌 열거형으로 하드코딩한다. `crates/kis-vts-executor`는 `openapivts.koreainvestment.com:29443`과 `VTTC*` 전용으로 영구 보존한다.
 2. **Cargo 의존성 CI 강제.** `cargo tree` 검사에서 `lagrange-api`와 `lagrange-collector`가 `kis-vts-executor`나 `kis-live-executor`를 의존하지 않고, `lagrange-api`가 `reqwest`를 의존하지 않으며, 두 실행기가 `lagrange-store`, `arrow`, `parquet` 및 서로를 의존하지 않음을 강제한다.
 3. **컨테이너·UID·시크릿 격리.** [compose.yml](../../deploy/compose.yml)에 `profiles: ["live"]` 서비스 `kis-live-executor`를 추가한다. UID는 `10003:10003`(`lagrange-api` `10001`, `kis-vts-executor` `10002`)으로 분리한다. `/var/lib/lagrange/data`는 마운트하지 않으며 `kis_live_*`, `db_live_password`, `live_webhook_url` 시크릿만 마운트한다.
-4. **DB Role 격리 (`0003_live_execution.sql`).** `live_control`, `live_account_snapshots`, `live_order_intents`, `live_order_legs` 4개 테이블과 전용 Role `live_executor`를 생성한다. `live_executor`는 4개 `live_*` 테이블 외 접근 불가이며 `kill_switch`, `active_strategy_id`, `execution_mode`, 5개 안전 상한을 변경할 수 없다.
+4. **DB Role 격리 (`0004_live_execution.sql`).** `live_control`, `live_account_snapshots`, `live_order_intents`, `live_order_legs` 4개 테이블과 전용 Role `live_executor`를 생성한다. `live_executor`는 4개 `live_*` 테이블 외 접근 불가이며 `kill_switch`, `active_strategy_id`, `execution_mode`, 5개 안전 상한을 변경할 수 없다.
 5. **실계좌 기본 한도 (`NOT NULL` fail-closed).**
 
 | 안전 장치 | 초기 기본값 | 동작 규칙 |
@@ -306,7 +306,9 @@ pub struct StrategyDefinition {
 	- `vts_control`에 `active_strategy_id`, `allowed_symbols_json`(초기값 ETF11 11종목), `execution_mode`, `last_auto_propose_date`, `last_auto_propose_outcome`, `last_auto_propose_at`, `last_auto_propose_notified_at` 추가.
 	- `vts_order_intents`에서 하드코딩된 6전략 `CHECK` 제거 및 `signal_source`, `approval_mode`, `allowed_universe_sha256` 추가.
 	- `app`과 `vts_executor`의 최소 권한 GRANT 갱신(`vts_executor`는 `vts_*` 4테이블 외 접근 불가 유지, `vts_control`에서는 `account_fingerprint`, `last_auto_propose_notified_at`, `updated_at`만 `UPDATE` 허용하고 `allowed_symbols_json`·`active_strategy_id`·`kill_switch`는 `SELECT` 전용 유지).
-2. **`0003_live_execution.sql` (Phase 3, Owner 실거래 승인 후).**
+2. **`0003_global_daa_pack.sql` (Phase 2, 팩 A 글로벌 동적 자산배분 ETF 시드).**
+	- `instrument_catalog`에 신규 글로벌 ETF 4종(`195980`, `261240`, `305080`, `304660`)을 추가하고 `114260.KRX`, `143850.KRX`, `195930.KRX` 표시명을 공식 KRX 종목명으로 정정하며, `strategy_registry`에 팩 A 5전략(`SHADOW` 4종, `RESEARCH` 1종)을 등록한다. 상세 설계는 [2026-12-25-phase2-global-daa-pack-design.md](2026-12-25-phase2-global-daa-pack-design.md)를 따른다.
+3. **`0004_live_execution.sql` (Phase 3, Owner 실거래 승인 후).**
 	- `live_control`(`allowed_symbols_json`, `active_strategy_id`, `execution_mode`, `last_auto_propose_*`, 5개 `NOT NULL` 상한 포함), `live_account_snapshots`, `live_order_intents`, `live_order_legs` 4개 테이블 및 `live_executor` Role 생성과 최소 권한 GRANT 적용.
 
 ---
@@ -339,6 +341,8 @@ Phase 1은 **전략 등록소(`RUST_BUILTIN` 및 `EXTERNAL_SIGNAL` CLI) + 계좌
 
 ### Phase 2. 첫 번째 새 전략 팩 추가, 최초 5~10년 백필 및 전진 검증 비교 (선택 C 확정)
 
+상세 종목 선정, 수학 명세, `backfill-etf` CLI, 전진 검증·비교 API 및 PR 단위 체크리스트는 [2026-12-25-phase2-global-daa-pack-design.md](2026-12-25-phase2-global-daa-pack-design.md)에 정의한다.
+
 - **1차 구현, 팩 A 글로벌 동적 자산배분 ETF 전략군 + 연구 비교 도구.**
 	1. **신규 등록 ETF 최초 5~10년 과거 일봉·KSD 일괄 백필 경로 추가.** 현재 `lagrange-collector catch-up`은 Curated Parquet 이력이 없는 신규 ETF에 대해 직전 1일치만 수집하는 한계가 있다. `lagrange-collector backfill-etf --symbol <XXXXXX> --from <YYYY-MM-DD>`(또는 신규 종목 최초 `catch-up` 시 지정 시작일부터 100일 창 분할 수집 + KSD 6종 전수 검증) 경로를 구현한다.
 	2. KRX 상장 글로벌 ETF 후보 종목의 상장일·거래대금·KSD 이력을 확인해 `instrument_catalog`에 등록하고 5~10년 과거 데이터를 일괄 백필한다.
@@ -353,7 +357,7 @@ Phase 1은 **전략 등록소(`RUST_BUILTIN` 및 `EXTERNAL_SIGNAL` CLI) + 계좌
 
 Phase 0의 ISA 확인, Owner 실거래 승인, `AGENTS.md` 개정 완료 후 착수한다.
 
-1. `0003_live_execution.sql` 및 `live_executor` DB Role 추가, 권한 격리 통합 테스트 통과.
+1. `0004_live_execution.sql` 및 `live_executor` DB Role 추가, 권한 격리 통합 테스트 통과.
 2. `crates/kis-live-executor`(`openapi.koreainvestment.com:9443`, `TTTC*` 5채널, `SafetyLimitsPolicy::LiveStrict`, 필수 Discord/Slack 비식별 웹훅) 구현.
 3. `lagrange-api` `/api/v1/live/*` 및 웹 `/execution` **Live (ISA)** 탭 추가.
 4. [compose.yml](../../deploy/compose.yml) `profiles: ["live"]` 추가, CI `cargo tree` 검사 갱신, 14 GiB 호스트 순차 빌드.
