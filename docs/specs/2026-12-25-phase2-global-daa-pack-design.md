@@ -68,7 +68,7 @@ flowchart LR
 | `305080.KRX` | TIGER 미국채10년선물 | 2018-08-30 | 약 11,600원 | `BOND_ETF`, 과세 | 미국 중장기채 (IEF와 AGG 프록시) | `2018-08-30` | 기존 보유 `148070.KRX` (KOSEF 국고채10년) |
 | `304660.KRX` | KODEX 미국30년국채울트라선물(H) | 2018-09-12 | 약 7,100원 | `BOND_ETF`, 과세 | 미국 초장기채 (TLT 프록시) | `2018-09-12` | `305080.KRX` 단일 채권 슬리브 축소 |
 
-4종 ETF는 모두 `return_basis = 'PRICE_RETURN_ONLY'`, `data_source = 'KIS_READ_DAILY_KSD'`로 등록한다. `0002_strategy_platform.sql`의 `instrument_catalog`와 `strategy_registry` `CHECK` 제약은 이미 `GLOBAL_EQUITY_ETF`, `BOND_ETF`, `FX_ETF`, `GLOBAL_DAA_ETF`를 허용하므로 `0003_global_daa_pack.sql`은 제약 변경 없이 행 시드와 표시명 정정만 수행한다. `PR-2D` 실제 백필에서 특정 종목에 과거 액면분할, 병합, 감자 같은 비현금 기업행동이 감지되어 KSD가 fail-closed 중단되면, 무수정 가격을 강제 적재하지 않고 위 대체 후보로 교체한 뒤 전략을 승격한다.
+4종 ETF는 모두 `return_basis = 'PRICE_RETURN_ONLY'`, `data_source = 'KIS_READ_DAILY_KSD'`로 등록한다. `0002_strategy_platform.sql`의 `instrument_catalog`와 `strategy_registry` `CHECK` 제약은 이미 `GLOBAL_EQUITY_ETF`, `BOND_ETF`, `FX_ETF`, `GLOBAL_DAA_ETF`를 허용하므로 `0003_global_daa_pack.sql`은 제약 변경 없이 행 시드와 표시명 정정만 수행한다. `PR-2D` 실제 백필에서 특정 종목에 과거 액면분할, 병합, 감자 같은 비현금 기업행동이 감지되어 KSD가 fail-closed 중단되면, 무수정 가격을 강제 적재하지 않고 위 대체 후보로 코어 정의와 마이그레이션을 함께 갱신해 DB와 코어 유니버스 해시 정합성(`409 UNIVERSE_MISMATCH` 가드)을 유지한 뒤 전략을 승격한다.
 
 ---
 
@@ -138,7 +138,7 @@ lagrange-collector backfill-etf --symbol 305080 --from 2018-08-30 [--to 2026-12-
 	- 현재가 기준 조회(`FHKST01010100`)는 종목당 1 GET을 사용한다.
 4. **Raw와 Curated 원자 커밋.** 연도별 KSD 검증 통과 후에만 불변 Raw 배치(`raw/provider=kis/market=kr/...`)와 새 `version=<v+1>` Curated Parquet을 원자적 rename으로 커밋한다. 기존 Curated와 겹치는 거래일의 OHLCV가 다르면 `CatchupError::OverlapChanged`로 즉시 중단한다.
 5. **소요 시간 추정 (1 req/s 기준, inferred).** 1년당 약 11 GET(일봉 4건, KSD 7건)이므로 4종 신규 ETF 합계(`195980` 11년 약 122 GET, `261240` 10년 약 111 GET, `305080` 9년 약 100 GET, `304660` 9년 약 100 GET)는 총 약 433 GET이며 약 7~8분 안에 완료된다.
-6. **`catch-up`의 미백필 종목 안전 차단.** `catch-up`은 활성 `RUST_BUILTIN` 전략의 유니버스에 Curated 이력이 0행인 종목이 포함되면 직전 1일치만 수집해 전액 현금을 발행하지 않고 `CatchupError::MissingData("initial_backfill_required")`로 fail-closed 실패한다.
+6. **`catch-up`의 미백필 종목 전략별 안전 차단.** `catch-up`은 `VTS_ELIGIBLE` 또는 `LIVE_ELIGIBLE`인 `RUST_BUILTIN` 전략의 유니버스에 Curated 이력이 0행인 종목이 포함되면 `CatchupError::MissingData("initial_backfill_required")`로 즉시 fail-closed 실패한다. 아직 최초 백필이 끝나지 않은 `SHADOW` 전략은 기존 ETF11과 Stock V2 일일 수집을 중단시키지 않도록 해당 `SHADOW` 전략만 건너뛰고 `skipped_unbackfilled`로 보고하며, 백필 완료 다음 실행부터 자동 편입한다.
 
 ---
 
