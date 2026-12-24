@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use crate::domain::*;
+use crate::registry::TaxClass;
 
 const AVG_COST_SCALE: u8 = 20;
 const RATIO_SCALE: u8 = 16;
@@ -418,8 +419,8 @@ pub fn target_quantity(
     })
 }
 
-pub fn sell_realized_gain_tax(
-    instrument: &InstrumentId,
+pub fn sell_realized_gain_tax_with_class(
+    tax_class: TaxClass,
     proceeds: FixedPoint,
     quantity: u64,
     avg_cost: FixedPoint,
@@ -429,8 +430,10 @@ pub fn sell_realized_gain_tax(
     if tax_mode == TaxMode::Untaxed || quantity == 0 {
         return Ok(FixedPoint::ZERO);
     }
-    let canonical = instrument.canonical();
-    if KR_TAX_EXEMPT_DOMESTIC_EQUITY_ETFS.contains(&canonical.as_str()) {
+    if matches!(
+        tax_class,
+        TaxClass::ExemptDomesticEquityEtf | TaxClass::KrCommonStock
+    ) {
         return Ok(FixedPoint::ZERO);
     }
     let cost_basis = fp_mul(avg_cost, fp_u64(quantity)?)?;
@@ -440,6 +443,23 @@ pub fn sell_realized_gain_tax(
     }
     let tax_rate = FixedPoint::from_i128(KR_REALIZED_GAIN_TAX_NUM, 3)?;
     fp_mul(gain, tax_rate)
+}
+
+pub fn sell_realized_gain_tax(
+    instrument: &InstrumentId,
+    proceeds: FixedPoint,
+    quantity: u64,
+    avg_cost: FixedPoint,
+    fee: FixedPoint,
+    tax_mode: TaxMode,
+) -> Result<FixedPoint, LedgerError> {
+    let canonical = instrument.canonical();
+    let tax_class = if KR_TAX_EXEMPT_DOMESTIC_EQUITY_ETFS.contains(&canonical.as_str()) {
+        TaxClass::ExemptDomesticEquityEtf
+    } else {
+        TaxClass::TaxableNonEquityEtf
+    };
+    sell_realized_gain_tax_with_class(tax_class, proceeds, quantity, avg_cost, fee, tax_mode)
 }
 
 pub fn lot_quantization_l1_drag(
@@ -502,6 +522,34 @@ pub fn simulate_etf11(
     eval_dates: &[TradingDate],
     inflow_dates: &BTreeSet<TradingDate>,
     profile: &AccountProfile,
+) -> Result<SimulationResult, LedgerError> {
+    let mut tax_classes = BTreeMap::new();
+    for canonical in KR_ETF_CORE_INSTRUMENTS {
+        let instrument = InstrumentId::parse(canonical)?;
+        let tax_class = if KR_TAX_EXEMPT_DOMESTIC_EQUITY_ETFS.contains(&canonical) {
+            TaxClass::ExemptDomesticEquityEtf
+        } else {
+            TaxClass::TaxableNonEquityEtf
+        };
+        tax_classes.insert(instrument, tax_class);
+    }
+    simulate_portfolio(
+        bars_by_date,
+        decisions,
+        eval_dates,
+        inflow_dates,
+        profile,
+        &tax_classes,
+    )
+}
+
+pub fn simulate_portfolio(
+    bars_by_date: &BTreeMap<TradingDate, BTreeMap<InstrumentId, DailyBar>>,
+    decisions: &BTreeMap<TradingDate, PlannedTarget>,
+    eval_dates: &[TradingDate],
+    inflow_dates: &BTreeSet<TradingDate>,
+    profile: &AccountProfile,
+    tax_classes: &BTreeMap<InstrumentId, TaxClass>,
 ) -> Result<SimulationResult, LedgerError> {
     if profile.initial_capital_krw <= 0 {
         return Err(LedgerError::InvalidParameter(
@@ -721,8 +769,12 @@ pub fn simulate_etf11(
                 let notional = fp_mul(fp_u64(quantity)?, fill_price)?;
                 let cost = fp_mul(notional, rate)?;
                 let average_cost = *avg_cost.get(instrument).unwrap_or(&FixedPoint::ZERO);
-                let tax = sell_realized_gain_tax(
-                    instrument,
+                let tax_class = tax_classes
+                    .get(instrument)
+                    .copied()
+                    .unwrap_or(TaxClass::TaxableNonEquityEtf);
+                let tax = sell_realized_gain_tax_with_class(
+                    tax_class,
                     notional,
                     quantity,
                     average_cost,
@@ -1400,5 +1452,96 @@ mod tests {
         // actual weight 500000/600000 = 0.833333..., cash weight 0.166666...
         assert!(drag > FixedPoint::parse("0.33").unwrap());
         assert!(drag < FixedPoint::parse("0.34").unwrap());
+    }
+
+    #[test]
+    fn simulate_portfolio_applies_per_instrument_tax_class_for_custom_symbol() {
+        let d0 = date("2026-01-02");
+        let d1 = date("2026-01-05");
+        let d2 = date("2026-01-06");
+
+        let mut bars: BTreeMap<TradingDate, BTreeMap<InstrumentId, DailyBar>> = BTreeMap::new();
+        for (day, open, close, high, low) in [
+            (d0, "10000", "10000", "10100", "9900"),
+            (d1, "10000", "10000", "10100", "9900"),
+            (d2, "10200", "10200", "10300", "10100"),
+        ] {
+            bars.insert(
+                day,
+                BTreeMap::from([(
+                    instrument("005930"),
+                    bar("005930", &day.to_string(), open, high, low, close),
+                )]),
+            );
+        }
+        let mut decisions = BTreeMap::new();
+        decisions.insert(
+            d1,
+            PlannedTarget {
+                signal_date: d0,
+                weights_ppm: weight_map(&[("005930", 1_000_000)]),
+                cash_ppm: 0,
+            },
+        );
+        decisions.insert(
+            d2,
+            PlannedTarget {
+                signal_date: d1,
+                weights_ppm: BTreeMap::new(),
+                cash_ppm: 1_000_000,
+            },
+        );
+        let eval_dates = vec![d1, d2];
+        let profile = AccountProfile::kr_individual_buf200();
+        let custom = instrument("005930");
+
+        let exempt_classes = BTreeMap::from([(custom.clone(), TaxClass::ExemptDomesticEquityEtf)]);
+        let exempt = simulate_portfolio(
+            &bars,
+            &decisions,
+            &eval_dates,
+            &BTreeSet::new(),
+            &profile,
+            &exempt_classes,
+        )
+        .unwrap();
+        assert_eq!(exempt.metrics.total_tax_paid, FixedPoint::ZERO);
+        assert!(
+            exempt.metrics.accounting_conservation_error.abs()
+                <= FixedPoint::from_i128(1, 6).unwrap()
+        );
+
+        let taxable_classes = BTreeMap::from([(custom.clone(), TaxClass::TaxableNonEquityEtf)]);
+        let taxable = simulate_portfolio(
+            &bars,
+            &decisions,
+            &eval_dates,
+            &BTreeSet::new(),
+            &profile,
+            &taxable_classes,
+        )
+        .unwrap();
+        assert!(taxable.metrics.total_tax_paid > FixedPoint::ZERO);
+        assert!(
+            taxable.metrics.accounting_conservation_error.abs()
+                <= FixedPoint::from_i128(1, 6).unwrap()
+        );
+        assert!(taxable.metrics.ending_nav < exempt.metrics.ending_nav);
+
+        // Missing map entries default fail-closed to taxable non-equity ETF.
+        let defaulted = simulate_portfolio(
+            &bars,
+            &decisions,
+            &eval_dates,
+            &BTreeSet::new(),
+            &profile,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            defaulted.metrics.total_tax_paid,
+            taxable.metrics.total_tax_paid
+        );
+        assert_eq!(defaulted.metrics.ending_nav, taxable.metrics.ending_nav);
     }
 }
