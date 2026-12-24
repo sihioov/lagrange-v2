@@ -20,6 +20,7 @@ use thiserror::Error;
 pub const KIS_VTS_ORIGIN: &str = "https://openapivts.koreainvestment.com:29443";
 pub const KIS_VTS_TOKEN_PATH: &str = "/oauth2/tokenP";
 pub const MAX_RESPONSE_BYTES: usize = 1_000_000;
+pub const BUYABLE_FEE_HEADROOM_BPS: u64 = 15;
 
 const MAX_PAGES: usize = 10;
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
@@ -774,11 +775,9 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
         let output = output
             .as_object()
             .ok_or(VtsClientError::MalformedResponse)?;
-        let buy_quantity = parse_u64_field(output, "nrcvb_buy_qty")?;
+        let _nrcvb_buy_qty = parse_u64_field(output, "nrcvb_buy_qty")?;
         let buy_amount = parse_u64_field(output, "nrcvb_buy_amt")?;
-        let price =
-            u64::try_from(limit_price_krw).map_err(|_| VtsClientError::InvalidLimitPrice)?;
-        Ok(buy_quantity.min(buy_amount / price))
+        limit_buyable_quantity(buy_amount, limit_price_krw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -965,6 +964,25 @@ fn validate_krx_limit_price(price: i64) -> Result<(), VtsClientError> {
     } else {
         Err(VtsClientError::InvalidLimitPrice)
     }
+}
+
+pub fn limit_buyable_quantity(
+    buy_amount_krw: u64,
+    limit_price_krw: i64,
+) -> Result<u64, VtsClientError> {
+    if limit_price_krw <= 0 {
+        return Err(VtsClientError::InvalidLimitPrice);
+    }
+    let price = u128::try_from(limit_price_krw).map_err(|_| VtsClientError::InvalidLimitPrice)?;
+    let numerator = price
+        .checked_mul(10_000 + u128::from(BUYABLE_FEE_HEADROOM_BPS))
+        .ok_or(VtsClientError::InvalidLimitPrice)?;
+    let unit_cost = numerator.div_ceil(10_000);
+    if unit_cost == 0 {
+        return Err(VtsClientError::InvalidLimitPrice);
+    }
+    let quantity = u128::from(buy_amount_krw) / unit_cost;
+    u64::try_from(quantity).map_err(|_| VtsClientError::InvalidQuantity)
 }
 
 fn compact_date(date: NaiveDate) -> String {
@@ -1580,7 +1598,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buyable_quantity_uses_min_of_quantity_and_amount_over_price() {
+    async fn buyable_quantity_sizes_limit_order_from_cash_with_fee_headroom() {
         let transport = FakeTransport::new(|request, _| {
             if request.path == KIS_VTS_TOKEN_PATH {
                 return Ok(token_response());
@@ -1590,8 +1608,8 @@ mod tests {
                 serde_json::json!({
                     "rt_cd": "0",
                     "output": {
-                        "nrcvb_buy_qty": "100",
-                        "nrcvb_buy_amt": "500000"
+                        "nrcvb_buy_qty": "32",
+                        "nrcvb_buy_amt": "3440000"
                     }
                 }),
                 None,
@@ -1599,10 +1617,11 @@ mod tests {
         });
         let client = client_with(transport);
         let quantity = client
-            .inquire_buyable_quantity("069500", 10_000)
+            .inquire_buyable_quantity("069500", 82_110)
             .await
             .expect("buyable quantity");
-        assert_eq!(quantity, 50);
+        assert_eq!(quantity, 41);
+        assert!(quantity >= 40);
 
         let requests = client.transport.recorded();
         let buyable = requests
@@ -1615,6 +1634,77 @@ mod tests {
         assert_eq!(buyable.query_value("ORD_DVSN"), Some("01"));
         assert_eq!(buyable.query_value("CMA_EVLU_AMT_ICLD_YN"), Some("N"));
         assert_eq!(buyable.query_value("OVRS_ICLD_YN"), Some("N"));
+    }
+
+    #[tokio::test]
+    async fn buyable_quantity_applies_fee_headroom_at_exact_cash() {
+        for (buy_amount, expected) in [(500_000_u64, 49_u64), (500_750, 50)] {
+            let transport = FakeTransport::new(move |request, _| {
+                if request.path == KIS_VTS_TOKEN_PATH {
+                    return Ok(token_response());
+                }
+                Ok(json_response(
+                    serde_json::json!({
+                        "rt_cd": "0",
+                        "output": {
+                            "nrcvb_buy_qty": "999",
+                            "nrcvb_buy_amt": buy_amount.to_string()
+                        }
+                    }),
+                    None,
+                ))
+            });
+            let client = client_with(transport);
+            let quantity = client
+                .inquire_buyable_quantity("069500", 10_000)
+                .await
+                .expect("buyable quantity");
+            assert_eq!(quantity, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn buyable_quantity_rejects_missing_or_malformed_nrcvb_buy_qty() {
+        let missing = FakeTransport::new(|request, _| {
+            if request.path == KIS_VTS_TOKEN_PATH {
+                return Ok(token_response());
+            }
+            Ok(json_response(
+                serde_json::json!({
+                    "rt_cd": "0",
+                    "output": {
+                        "nrcvb_buy_amt": "500000"
+                    }
+                }),
+                None,
+            ))
+        });
+        let error = client_with(missing)
+            .inquire_buyable_quantity("069500", 10_000)
+            .await
+            .expect_err("missing nrcvb_buy_qty fails closed");
+        assert_eq!(error, VtsClientError::MissingField("nrcvb_buy_qty"));
+
+        let malformed = FakeTransport::new(|request, _| {
+            if request.path == KIS_VTS_TOKEN_PATH {
+                return Ok(token_response());
+            }
+            Ok(json_response(
+                serde_json::json!({
+                    "rt_cd": "0",
+                    "output": {
+                        "nrcvb_buy_qty": "not-a-number",
+                        "nrcvb_buy_amt": "500000"
+                    }
+                }),
+                None,
+            ))
+        });
+        let error = client_with(malformed)
+            .inquire_buyable_quantity("069500", 10_000)
+            .await
+            .expect_err("malformed nrcvb_buy_qty fails closed");
+        assert_eq!(error, VtsClientError::MalformedResponse);
     }
 
     #[tokio::test]
