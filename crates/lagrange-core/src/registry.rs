@@ -18,6 +18,9 @@ use crate::etf11::{
     Etf11TargetSnapshot, Reason, ReasonCode, compute_etf11_target,
 };
 use crate::execution::{SignalTargetInput, reject_forbidden_credential_keys};
+use crate::global_daa::{
+    GlobalDaaStrategyId, GlobalDaaStrategyPlugin, global_daa_strategy_definitions,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RegistryError {
@@ -41,6 +44,8 @@ pub enum RegistryError {
     Domain(#[from] DomainError),
     #[error("ETF11 error: {0}")]
     Etf11(#[from] Etf11Error),
+    #[error("ledger error: {0}")]
+    Ledger(#[from] crate::ledger::LedgerError),
     #[error("execution error: {0}")]
     Execution(#[from] crate::execution::ExecutionError),
 }
@@ -551,13 +556,14 @@ impl StrategyRegistry {
     pub fn builtin() -> Self {
         let mut registry = Self::new();
         for definition in builtin_strategy_definitions() {
-            let Ok(strategy) = Etf11StrategyId::from_str(&definition.strategy_id) else {
-                continue;
-            };
-            registry.register(Box::new(Etf11StrategyPlugin {
-                strategy,
-                definition,
-            }));
+            if let Ok(strategy) = Etf11StrategyId::from_str(&definition.strategy_id) {
+                registry.register(Box::new(Etf11StrategyPlugin {
+                    strategy,
+                    definition,
+                }));
+            } else if let Ok(strategy) = GlobalDaaStrategyId::from_str(&definition.strategy_id) {
+                registry.register(Box::new(GlobalDaaStrategyPlugin::new(strategy)));
+            }
         }
         registry
     }
@@ -630,7 +636,7 @@ pub fn builtin_instrument_catalog() -> Vec<InstrumentSpec> {
         ),
         (
             "114260.KRX",
-            "KODEX 국고채10년",
+            "KODEX 국고채3년",
             AssetClass::BondEtf,
             TaxClass::TaxableNonEquityEtf,
         ),
@@ -648,7 +654,7 @@ pub fn builtin_instrument_catalog() -> Vec<InstrumentSpec> {
         ),
         (
             "143850.KRX",
-            "TIGER 미국S&P500",
+            "TIGER 미국S&P500선물(H)",
             AssetClass::GlobalEquityEtf,
             TaxClass::TaxableNonEquityEtf,
         ),
@@ -672,7 +678,13 @@ pub fn builtin_instrument_catalog() -> Vec<InstrumentSpec> {
         ),
         (
             "195930.KRX",
-            "TIGER 유로스탁스50(합성)",
+            "TIGER 유로스탁스50(합성 H)",
+            AssetClass::GlobalEquityEtf,
+            TaxClass::TaxableNonEquityEtf,
+        ),
+        (
+            "195980.KRX",
+            "PLUS 신흥국MSCI(합성 H)",
             AssetClass::GlobalEquityEtf,
             TaxClass::TaxableNonEquityEtf,
         ),
@@ -681,6 +693,24 @@ pub fn builtin_instrument_catalog() -> Vec<InstrumentSpec> {
             "KODEX 코스닥150",
             AssetClass::KrEquityEtf,
             TaxClass::ExemptDomesticEquityEtf,
+        ),
+        (
+            "261240.KRX",
+            "KODEX 미국달러선물",
+            AssetClass::FxEtf,
+            TaxClass::TaxableNonEquityEtf,
+        ),
+        (
+            "304660.KRX",
+            "KODEX 미국30년국채울트라선물(H)",
+            AssetClass::BondEtf,
+            TaxClass::TaxableNonEquityEtf,
+        ),
+        (
+            "305080.KRX",
+            "TIGER 미국채10년선물",
+            AssetClass::BondEtf,
+            TaxClass::TaxableNonEquityEtf,
         ),
     ];
     entries
@@ -700,6 +730,13 @@ pub fn builtin_instrument_catalog() -> Vec<InstrumentSpec> {
         .collect()
 }
 
+pub fn builtin_tax_classes() -> BTreeMap<InstrumentId, TaxClass> {
+    builtin_instrument_catalog()
+        .into_iter()
+        .map(|spec| (spec.instrument_id, spec.tax_class))
+        .collect()
+}
+
 fn etf11_universe() -> Vec<InstrumentId> {
     KR_ETF_CORE_INSTRUMENTS
         .iter()
@@ -710,6 +747,12 @@ fn etf11_universe() -> Vec<InstrumentId> {
 }
 
 pub fn builtin_strategy_definitions() -> Vec<StrategyDefinition> {
+    let mut all = etf11_strategy_definitions();
+    all.extend(global_daa_strategy_definitions());
+    all
+}
+
+fn etf11_strategy_definitions() -> Vec<StrategyDefinition> {
     let definitions = [
         (
             Etf11StrategyId::BuyAndHold,
@@ -1504,8 +1547,8 @@ mod tests {
     #[test]
     fn builtin_catalog_and_definitions_match_etf11_contract() {
         let catalog = builtin_instrument_catalog();
-        assert_eq!(catalog.len(), KR_ETF_CORE_INSTRUMENTS.len());
-        assert_eq!(catalog.len(), 11);
+        assert_eq!(catalog.len(), KR_ETF_CORE_INSTRUMENTS.len() + 4);
+        assert_eq!(catalog.len(), 15);
         let mut symbols = BTreeSet::new();
         for spec in &catalog {
             assert!(spec.is_active);
@@ -1515,6 +1558,9 @@ mod tests {
             assert!(symbols.insert(spec.instrument_id.canonical()));
         }
         for canonical in KR_ETF_CORE_INSTRUMENTS {
+            assert!(symbols.contains(canonical));
+        }
+        for canonical in ["195980.KRX", "261240.KRX", "304660.KRX", "305080.KRX"] {
             assert!(symbols.contains(canonical));
         }
         let by_symbol: BTreeMap<_, _> = catalog
@@ -1537,9 +1583,29 @@ mod tests {
             "153130.KRX",
             "192090.KRX",
             "195930.KRX",
+            "195980.KRX",
+            "261240.KRX",
+            "304660.KRX",
+            "305080.KRX",
         ] {
             assert_eq!(by_symbol[symbol].tax_class, TaxClass::TaxableNonEquityEtf);
         }
+        assert_eq!(by_symbol["114260.KRX"].display_name, "KODEX 국고채3년");
+        assert_eq!(
+            by_symbol["143850.KRX"].display_name,
+            "TIGER 미국S&P500선물(H)"
+        );
+        assert_eq!(
+            by_symbol["195930.KRX"].display_name,
+            "TIGER 유로스탁스50(합성 H)"
+        );
+        assert_eq!(
+            by_symbol["195980.KRX"].asset_class,
+            AssetClass::GlobalEquityEtf
+        );
+        assert_eq!(by_symbol["261240.KRX"].asset_class, AssetClass::FxEtf);
+        assert_eq!(by_symbol["304660.KRX"].asset_class, AssetClass::BondEtf);
+        assert_eq!(by_symbol["305080.KRX"].asset_class, AssetClass::BondEtf);
         assert_eq!(by_symbol["114260.KRX"].asset_class, AssetClass::BondEtf);
         assert_eq!(
             by_symbol["132030.KRX"].asset_class,
@@ -1555,7 +1621,17 @@ mod tests {
         );
 
         let definitions = builtin_strategy_definitions();
-        assert_eq!(definitions.len(), 6);
+        assert_eq!(definitions.len(), 11);
+        let etf11_definitions = definitions
+            .iter()
+            .filter(|definition| definition.strategy_family == StrategyFamily::Etf11Baseline)
+            .collect::<Vec<_>>();
+        assert_eq!(etf11_definitions.len(), 6);
+        let global_daa_definitions = definitions
+            .iter()
+            .filter(|definition| definition.strategy_family == StrategyFamily::GlobalDaaEtf)
+            .collect::<Vec<_>>();
+        assert_eq!(global_daa_definitions.len(), 5);
         let expected_ids = [
             "buy_and_hold",
             "inverse_volatility",
@@ -1564,7 +1640,7 @@ mod tests {
             "dual_momentum",
             "equal_weight",
         ];
-        for (definition, expected_id) in definitions.iter().zip(expected_ids) {
+        for (definition, expected_id) in etf11_definitions.iter().zip(expected_ids) {
             assert_eq!(definition.strategy_id, expected_id);
             assert_eq!(definition.engine_kind, StrategyEngineKind::RustBuiltin);
             assert_eq!(definition.strategy_family, StrategyFamily::Etf11Baseline);

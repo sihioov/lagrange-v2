@@ -3240,7 +3240,16 @@ mod tests {
         }
 
         fn add_strategy(&self, strategy: StrategyRegistryRow) {
-            self.state.lock().unwrap().strategy_registry.push(strategy);
+            let mut state = self.state.lock().unwrap();
+            if let Some(existing) = state
+                .strategy_registry
+                .iter_mut()
+                .find(|row| row.strategy_id == strategy.strategy_id)
+            {
+                *existing = strategy;
+            } else {
+                state.strategy_registry.push(strategy);
+            }
         }
 
         fn set_vts_snapshot(&self, snapshot: VtsAccountSnapshotRow) {
@@ -4543,7 +4552,13 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let value = response_json(response).await;
         let strategies = value["strategies"].as_array().unwrap();
-        assert_eq!(strategies.len(), 6);
+        assert_eq!(strategies.len(), 11);
+        let baa = strategies
+            .iter()
+            .find(|item| item["strategy_id"] == "baa_g4_top3_kr")
+            .unwrap();
+        assert_eq!(baa["strategy_family"], "GLOBAL_DAA_ETF");
+        assert_eq!(baa["status"], "SHADOW");
         let relative = strategies
             .iter()
             .find(|item| item["strategy_id"] == "relative_momentum")
