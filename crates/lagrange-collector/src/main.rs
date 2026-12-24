@@ -1,12 +1,15 @@
 //! `lagrange-collector`: one-shot idempotent EOD catch-up collector.
 
+pub mod auto_propose;
 pub mod catchup;
+pub mod external_signal;
 pub mod kis_read;
 pub mod raw_import;
 
 use std::env;
 use std::path::PathBuf;
 
+use chrono::{NaiveDate, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use lagrange_core::domain::{InstrumentId, Secret, TradingDate};
 use lagrange_store::db::{DbError, PgAppRepo};
@@ -15,10 +18,12 @@ use lagrange_store::raw::ManifestAuditReport;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use thiserror::Error;
 
+use crate::auto_propose::{AutoProposeTarget, run_auto_propose};
 use crate::catchup::{
     CatchUpRequest, CatchUpScope, compute_etf11_publications_from_root, run_catchup,
     run_correct_generation,
 };
+use crate::external_signal::publish_signal_from_path;
 use crate::kis_read::{KisReadClient, ReqwestTransport};
 use crate::raw_import::import_etf11_raw_history;
 
@@ -61,6 +66,42 @@ enum Command {
         #[arg(long)]
         publish_as_of: Option<TradingDate>,
     },
+    #[command(name = "publish-signal")]
+    PublishSignal {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    #[command(name = "auto-propose")]
+    AutoPropose {
+        #[arg(long, value_enum)]
+        target: AutoProposeTargetArg,
+        #[arg(long)]
+        date: Option<NaiveDate>,
+        #[arg(long)]
+        kill_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AutoProposeTargetArg {
+    #[value(name = "vts")]
+    Vts,
+}
+
+impl From<AutoProposeTargetArg> for AutoProposeTarget {
+    fn from(value: AutoProposeTargetArg) -> Self {
+        match value {
+            AutoProposeTargetArg::Vts => Self::Vts,
+        }
+    }
+}
+
+impl AutoProposeTargetArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vts => "VTS",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -103,6 +144,10 @@ enum CliError {
     StockNotRegistered,
     #[error(transparent)]
     Catchup(#[from] catchup::CatchupError),
+    #[error(transparent)]
+    ExternalSignal(#[from] external_signal::ExternalSignalError),
+    #[error(transparent)]
+    AutoPropose(#[from] auto_propose::AutoProposeError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -220,6 +265,43 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 summary.bars_added,
                 summary.partitions_written,
                 etf11_publications
+            );
+            Ok(())
+        }
+        Command::PublishSignal { file } => {
+            let repo = connect_repo().await?;
+            let published = publish_signal_from_path(&repo, &file).await?;
+            let strategy_id = published
+                .first()
+                .map(|publication| publication.strategy_id.as_str())
+                .unwrap_or("-");
+            println!(
+                "publish-signal strategy_id={} published={}",
+                strategy_id,
+                published.len()
+            );
+            Ok(())
+        }
+        Command::AutoPropose {
+            target,
+            date,
+            kill_file,
+        } => {
+            let repo = connect_repo().await?;
+            let now = Utc::now();
+            let today = date.unwrap_or_else(|| auto_propose::kst_today(now));
+            let kill_file = kill_file.unwrap_or_else(auto_propose::default_kill_file);
+            let report = run_auto_propose(&repo, target.into(), today, &kill_file, now).await?;
+            let intent_id = report
+                .intent_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            println!(
+                "auto-propose target={} date={} outcome={} intent_id={}",
+                target.as_str(),
+                report.date,
+                report.outcome,
+                intent_id
             );
             Ok(())
         }

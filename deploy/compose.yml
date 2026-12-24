@@ -183,6 +183,7 @@ services:
       KIS_READ_APP_KEY_FILE: /run/secrets/kis_read_app_key
       KIS_READ_APP_SECRET_FILE: /run/secrets/kis_read_app_secret
       DATA_ROOT: /var/lib/lagrange/data
+      VTS_KILL_FILE: /run/vts-kill/executor.kill
     secrets:
       - source: db_app_password
         target: db_app_password
@@ -201,6 +202,7 @@ services:
         mode: 0400
     volumes:
       - /var/lib/lagrange/data:/var/lib/lagrange/data:rw
+      - /var/lib/lagrange-v2/vts-kill:/run/vts-kill:ro
     networks: [internal, kis-egress]
     depends_on:
       postgres:

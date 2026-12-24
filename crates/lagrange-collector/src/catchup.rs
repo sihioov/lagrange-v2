@@ -13,8 +13,11 @@ use lagrange_core::domain::{
 use lagrange_core::etf11::{
     Etf11Error, Etf11Panel, Etf11StrategyId, Etf11TargetSnapshot, Reason, compute_etf11_target,
 };
+use lagrange_core::registry::{RegistryError, StrategyPanel, compute_builtin_strategy_target};
 use lagrange_core::stock_v2::{StockV2AdmittedInput, StockV2Error, StockV2SignalSnapshot};
-use lagrange_store::db::{DbError, NewEtf11Publication, PgAppRepo, StockUniverseRow};
+use lagrange_store::db::{
+    DbError, NewEtf11Publication, PgAppRepo, StockUniverseRow, StrategyRegistryRow,
+};
 use lagrange_store::parquet::{
     CuratedBarRow, ReadOnlyDataRoot, StoreError, WritableDataRoot, bars_partition_path,
 };
@@ -42,6 +45,8 @@ pub enum CatchupError {
     Etf11(#[from] Etf11Error),
     #[error(transparent)]
     StockV2(#[from] StockV2Error),
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
     #[error("halted non-cash corporate action {class} for {symbol}")]
     HaltedNonCashCorporateAction {
         class: KsdActionClass,
@@ -374,6 +379,78 @@ pub fn compute_etf11_publications_from_root(
     Ok(publications)
 }
 
+/// Computes one publication per active registered `RUST_BUILTIN` strategy
+/// from the same curated strategy panel.
+pub fn compute_registered_publications_from_root(
+    root: &ReadOnlyDataRoot,
+    strategies: &[StrategyRegistryRow],
+    as_of: TradingDate,
+) -> Result<Vec<NewEtf11Publication>, CatchupError> {
+    if strategies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut universe = BTreeSet::new();
+    for row in strategies {
+        for instrument in
+            crate::external_signal::parse_allowed_universe_json(&row.allowed_universe_json)?
+        {
+            universe.insert(instrument);
+        }
+    }
+    let mut bars = BTreeMap::new();
+    for instrument in universe {
+        let rows = load_latest_curated_rows(root, &instrument)?;
+        if rows.is_empty() {
+            return Err(CatchupError::MissingData("strategy_curated_bars"));
+        }
+        let mut series = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.instrument_id != instrument {
+                return Err(CatchupError::InvalidResponse("instrument_id"));
+            }
+            series.push(curated_row_to_daily(&row)?);
+        }
+        series.sort_by_key(|bar| bar.trading_date);
+        if series
+            .windows(2)
+            .any(|pair| pair[0].trading_date >= pair[1].trading_date)
+        {
+            return Err(CatchupError::DuplicateBarDate);
+        }
+        bars.insert(instrument, series);
+    }
+    let panel = StrategyPanel::new(bars)?;
+    let data_manifest_sha256 = match root.verify_raw_manifest("kis", "kr") {
+        Ok(report) => report.manifest_sha256.as_str().to_owned(),
+        Err(StoreError::Raw(RawStoreError::ManifestNotFound { .. })) => ContentHash::from_bytes(
+            &serde_json::to_vec(panel.bars()).map_err(|_| CatchupError::Serialization)?,
+        )
+        .as_str()
+        .to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut publications = Vec::with_capacity(strategies.len());
+    for row in strategies {
+        let snapshot = compute_builtin_strategy_target(&row.strategy_id, &panel, as_of)?;
+        let cash_weight_ppm =
+            i32::try_from(snapshot.cash_weight_ppm.get()).map_err(|_| CatchupError::Arithmetic)?;
+        publications.push(NewEtf11Publication {
+            as_of: as_of.as_naive(),
+            strategy_id: snapshot.strategy_id.clone(),
+            strategy_version: snapshot.strategy_version.clone(),
+            cash_weight_ppm,
+            targets_json: etf11_targets_json(&snapshot),
+            portfolio_reasons_json: etf11_reasons_json(&snapshot.portfolio_reasons),
+            data_manifest_sha256: data_manifest_sha256.clone(),
+            target_snapshot_sha256: snapshot.target_snapshot_sha256.as_str().to_owned(),
+            signal_source: "RULE_ENGINE".to_owned(),
+            allowed_universe_sha256: Some(row.allowed_universe_sha256.clone()),
+        });
+    }
+    Ok(publications)
+}
+
 /// Offset-aware confirmed ETF11 date: after 16:35 KST today, otherwise yesterday.
 pub fn confirmed_etf11_as_of(now_utc: DateTime<Utc>) -> TradingDate {
     let kst = kst_time(now_utc);
@@ -515,56 +592,98 @@ async fn run_etf11_phase<T: HttpTransport>(
     as_of: TradingDate,
     summary: &mut CatchUpSummary,
 ) -> Result<(), CatchupError> {
-    let last_curated = latest_curated_etf11_date(&root.as_read_only())?;
-    let last_db = repo
-        .latest_etf11_as_of()
-        .await?
-        .map(TradingDate::from_naive);
+    let registry = repo.list_strategy_registry().await?;
+    let collectible: Vec<StrategyRegistryRow> = registry
+        .into_iter()
+        .filter(|row| {
+            matches!(
+                row.status.as_str(),
+                "SHADOW" | "VTS_ELIGIBLE" | "LIVE_ELIGIBLE"
+            )
+        })
+        .collect();
+    let active: Vec<StrategyRegistryRow> = collectible
+        .iter()
+        .filter(|row| row.engine_kind == "RUST_BUILTIN")
+        .cloned()
+        .collect();
 
-    let need_fetch = last_curated.is_none_or(|date| date < as_of);
-    if need_fetch {
-        let start = match last_curated {
-            Some(date) => date.checked_add_days(1)?,
-            None => as_of,
-        };
-        if start <= as_of {
-            fetch_and_persist_etf11_bars(root, client, start, as_of).await?;
+    let mut universe = BTreeSet::new();
+    for row in &collectible {
+        for instrument in
+            crate::external_signal::parse_allowed_universe_json(&row.allowed_universe_json)?
+        {
+            universe.insert(instrument);
+        }
+    }
+    if universe.is_empty() {
+        for symbol in KR_ETF_CORE_INSTRUMENTS {
+            universe.insert(InstrumentId::parse(symbol)?);
         }
     }
 
-    // Always publish to DB when `etf11_publications` does not yet have `as_of`
-    // (for example on cold cutover where curated Parquet is already up to date).
-    if last_db != Some(as_of) {
-        let publications = compute_etf11_publications_from_root(&root.as_read_only(), as_of)?;
+    let mut need_fetch = Vec::new();
+    for instrument in &universe {
+        let rows = load_latest_curated_rows(&root.as_read_only(), instrument)?;
+        if rows.last().is_none_or(|row| row.trading_date < as_of) {
+            need_fetch.push(instrument.clone());
+        }
+    }
+    if !need_fetch.is_empty() {
+        fetch_and_persist_symbol_bars(root, client, &need_fetch, as_of).await?;
+    }
+
+    let mut needs_publish = false;
+    for row in &active {
+        if repo
+            .get_etf11_publication(&row.strategy_id, Some(as_of.as_naive()))
+            .await?
+            .is_none()
+        {
+            needs_publish = true;
+            break;
+        }
+    }
+    if needs_publish {
+        let publications =
+            compute_registered_publications_from_root(&root.as_read_only(), &active, as_of)?;
         let published = repo.publish_etf11_batch(&publications).await?;
         summary.etf11_publications += published.len();
     }
     Ok(())
 }
 
-async fn fetch_and_persist_etf11_bars<T: HttpTransport>(
+async fn fetch_and_persist_symbol_bars<T: HttpTransport>(
     root: &WritableDataRoot,
     client: &KisReadClient<T>,
-    earliest: TradingDate,
+    instruments: &[InstrumentId],
     latest: TradingDate,
 ) -> Result<(), CatchupError> {
     let mut raw_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut fetched: BTreeMap<InstrumentId, Vec<(ParsedBar, ContentHash)>> = BTreeMap::new();
-    for symbol in KR_ETF_CORE_INSTRUMENTS {
-        let instrument = InstrumentId::parse(symbol)?;
+    for instrument in instruments {
+        let existing = load_latest_curated_rows(&root.as_read_only(), instrument)?;
+        let earliest = match existing.last() {
+            Some(row) => row.trading_date.checked_add_days(1)?,
+            None => latest,
+        };
+        if earliest > latest {
+            continue;
+        }
+        let symbol = instrument.canonical();
         let daily_replies = client
-            .fetch_daily_bars(&instrument, earliest, latest, "1")
+            .fetch_daily_bars(instrument, earliest, latest, "1")
             .await?;
         let ksd_pages = client
-            .fetch_etf11_ksd_actions(&instrument, earliest, latest)
+            .fetch_etf11_ksd_actions(instrument, earliest, latest)
             .await?;
         inspect_ksd_actions(&ksd_pages)?;
-        let reference = client.fetch_reference_price(&instrument).await?;
+        let reference = client.fetch_reference_price(instrument).await?;
 
         let mut symbol_bars = Vec::new();
         for (index, reply) in daily_replies.into_iter().enumerate() {
             let raw_hash = ContentHash::from_bytes(&reply.body);
-            for bar in parse_kis_daily_bars(&instrument, &reply.body)? {
+            for bar in parse_kis_daily_bars(instrument, &reply.body)? {
                 if bar.trading_date >= earliest && bar.trading_date <= latest {
                     symbol_bars.push((bar, raw_hash.clone()));
                 }
@@ -581,7 +700,10 @@ async fn fetch_and_persist_etf11_bars<T: HttpTransport>(
                 page.body,
             ));
         }
-        fetched.insert(instrument, symbol_bars);
+        fetched.insert(instrument.clone(), symbol_bars);
+    }
+    if raw_files.is_empty() {
+        return Ok(());
     }
 
     let entry = {
@@ -974,6 +1096,7 @@ fn error_code(error: &CatchupError) -> &'static str {
         CatchupError::Domain(_) => "DOMAIN_INVALID",
         CatchupError::Etf11(_) => "ETF11_ENGINE_FAILED",
         CatchupError::StockV2(_) => "STOCK_V2_ENGINE_FAILED",
+        CatchupError::Registry(_) => "STRATEGY_REGISTRY_FAILED",
         CatchupError::HaltedNonCashCorporateAction { class, .. } => class.halt_code(),
         CatchupError::MalformedJson => "MALFORMED_JSON",
         CatchupError::InvalidResponse(_) => "INVALID_RESPONSE",
@@ -1308,22 +1431,6 @@ pub(crate) fn load_latest_curated_rows(
     }
     rows.sort_by_key(|row| row.trading_date);
     Ok(rows)
-}
-
-fn latest_curated_etf11_date(root: &ReadOnlyDataRoot) -> Result<Option<TradingDate>, CatchupError> {
-    let mut latest_common: Option<TradingDate> = None;
-    for symbol in KR_ETF_CORE_INSTRUMENTS {
-        let instrument = InstrumentId::parse(symbol)?;
-        let rows = load_latest_curated_rows(root, &instrument)?;
-        let Some(last) = rows.last().map(|row| row.trading_date) else {
-            return Ok(None);
-        };
-        latest_common = Some(match latest_common {
-            Some(current) => current.min(last),
-            None => last,
-        });
-    }
-    Ok(latest_common)
 }
 
 pub(crate) fn write_curated_rows_for_version(

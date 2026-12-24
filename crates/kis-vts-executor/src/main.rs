@@ -6,10 +6,12 @@
 
 mod kis_vts;
 mod vts_db;
+mod webhook;
 mod worker;
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -22,6 +24,7 @@ pub const KIS_VTS_ORIGIN: &str = kis_vts::KIS_VTS_ORIGIN;
 
 use crate::kis_vts::{KisVtsClient, ReqwestVtsTransport, VtsCredentials};
 use crate::vts_db::VtsPgRepo;
+use crate::webhook::{ReqwestWebhookTransport, WebhookNotifier};
 use crate::worker::VtsWorker;
 
 #[derive(Debug, Parser)]
@@ -78,7 +81,18 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     let kill_file = PathBuf::from(
         env::var("VTS_KILL_FILE").unwrap_or_else(|_| "/run/vts-kill/executor.kill".to_owned()),
     );
-    let worker = VtsWorker::new(client, repo, kill_file);
+    let webhook_transport = ReqwestWebhookTransport::new().map_err(|_| CliError::Transport)?;
+    let webhook = match read_optional_secret_from_env("VTS_WEBHOOK_URL_FILE")? {
+        Some(url) => WebhookNotifier::enabled(url, webhook_transport),
+        None => WebhookNotifier::disabled(webhook_transport),
+    };
+    let worker = VtsWorker::with_clock_and_webhook(
+        client,
+        repo,
+        kill_file,
+        Arc::new(worker::default_kst_clock),
+        webhook,
+    );
 
     let tick_seconds = resolve_tick_seconds(cli.tick_seconds);
     if cli.once {
@@ -125,7 +139,21 @@ fn resolve_tick_seconds(cli_value: Option<u64>) -> u64 {
 
 fn read_secret_from_env(variable: &'static str) -> Result<Secret<String>, CliError> {
     let path = env::var(variable).map_err(|_| CliError::MissingEnv(variable))?;
-    let bytes = std::fs::read(&path).map_err(|_| CliError::SecretUnreadable(variable))?;
+    read_secret_from_path(&path, variable)
+}
+
+fn read_optional_secret_from_env(
+    variable: &'static str,
+) -> Result<Option<Secret<String>>, CliError> {
+    match env::var(variable) {
+        Ok(path) => read_secret_from_path(&path, variable).map(Some),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(CliError::InvalidSecret(variable)),
+    }
+}
+
+fn read_secret_from_path(path: &str, variable: &'static str) -> Result<Secret<String>, CliError> {
+    let bytes = std::fs::read(path).map_err(|_| CliError::SecretUnreadable(variable))?;
     let text = String::from_utf8(bytes).map_err(|_| CliError::SecretUnreadable(variable))?;
     let trimmed = text.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
