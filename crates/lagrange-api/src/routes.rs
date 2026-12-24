@@ -5,7 +5,6 @@
 //! PostgreSQL `vts_*` rows; order submission is owned by `kis-vts-executor`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,7 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use lagrange_core::domain::{
     DailyBar, FixedPoint, InstrumentId, MAX_ACTIVE_STOCK_V2_INSTRUMENTS, OrderSide, TradingDate,
     UtcTimestamp,
@@ -28,14 +27,13 @@ use lagrange_core::execution::{
     VtsPriceMode, VtsRebalancePlan, VtsRebalanceState, VtsSafetyLimits, plan_live_journal_with_tax,
     plan_rebalance, reconcile_live_journal, reject_forbidden_credential_keys,
 };
-use lagrange_core::ledger::{AccountProfile, SimulationResult, TaxMode};
+use lagrange_core::ledger::{SimulationResult, TaxMode};
 use lagrange_core::registry::{
-    RegistryError, StrategyEngineKind, StrategyPanel, TaxClass, builtin_tax_classes,
-    check_single_order_cap_consistency, parse_allowed_symbols_json, parse_targets_json,
+    StrategyEngineKind, TaxClass, check_single_order_cap_consistency, parse_allowed_symbols_json,
+    parse_targets_json,
 };
 use lagrange_core::walkforward::{
-    MAX_COMPARE_STRATEGIES, RISK_FREE_BENCHMARK_SYMBOL, SkippedStrategy, StrategyComparisonReport,
-    compare_builtin_strategies, simulate_builtin_strategy,
+    MAX_COMPARE_STRATEGIES, RISK_FREE_BENCHMARK_SYMBOL, SkipReason, SkippedStrategy,
 };
 use lagrange_store::db::{
     AuditEventRow, BackupRunRow, CollectorRunRow, DbError, Etf11PublicationRow,
@@ -51,6 +49,7 @@ use serde_json::{Map, Value as JsonValue, json};
 use uuid::Uuid;
 
 use crate::auth::{self, OwnerAuthConfig};
+use crate::strategy_service;
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_JOURNAL_LIMIT: i64 = 50;
@@ -979,30 +978,6 @@ struct SimulationRequest {
     end_date: Option<String>,
 }
 
-fn account_profile_from_id(profile_id: &str) -> Option<AccountProfile> {
-    match profile_id {
-        "isa_15bp_buf200" => Some(AccountProfile::isa_15bp_buf200()),
-        "kr_individual_buf200" => Some(AccountProfile::kr_individual_buf200()),
-        "illustrative_10bp" => Some(AccountProfile::illustrative_10bp()),
-        "zero_cost" => Some(AccountProfile::zero_cost()),
-        _ => None,
-    }
-}
-
-fn tax_classes_for_catalog(catalog: &[InstrumentCatalogRow]) -> BTreeMap<InstrumentId, TaxClass> {
-    let mut tax_classes = builtin_tax_classes();
-    for row in catalog {
-        let Ok(instrument) = InstrumentId::parse(&row.instrument_id) else {
-            continue;
-        };
-        let Ok(tax_class) = row.tax_class.parse::<TaxClass>() else {
-            continue;
-        };
-        tax_classes.insert(instrument, tax_class);
-    }
-    tax_classes
-}
-
 fn parse_request_date(
     raw: Option<String>,
     code: &'static str,
@@ -1013,184 +988,6 @@ fn parse_request_date(
             .map(Some)
             .map_err(|_| ApiError::bad_request(code, message)),
         _ => Ok(None),
-    }
-}
-
-fn latest_version_for_year(
-    data: &ReadOnlyDataRoot,
-    instrument: &InstrumentId,
-    year: i32,
-) -> Option<u32> {
-    let dir = data
-        .root()
-        .join("curated")
-        .join("bars")
-        .join("market=kr")
-        .join(format!("symbol={}", instrument.canonical()))
-        .join(format!("year={year:04}"));
-    let entries = fs::read_dir(dir).ok()?;
-    let mut best: Option<u32> = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(version) = name
-            .strip_prefix("version=")
-            .and_then(|raw| raw.parse::<u32>().ok())
-        {
-            best = Some(best.map_or(version, |current| current.max(version)));
-        }
-    }
-    best
-}
-
-fn read_instrument_bars(
-    data: &ReadOnlyDataRoot,
-    instrument: &InstrumentId,
-) -> Option<Vec<DailyBar>> {
-    let symbol_dir = data
-        .root()
-        .join("curated")
-        .join("bars")
-        .join("market=kr")
-        .join(format!("symbol={}", instrument.canonical()));
-    let entries = fs::read_dir(&symbol_dir).ok()?;
-    let mut years: Vec<i32> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(year) = name
-            .strip_prefix("year=")
-            .and_then(|raw| raw.parse::<i32>().ok())
-        {
-            years.push(year);
-        }
-    }
-    years.sort_unstable();
-    let mut series: Vec<DailyBar> = Vec::new();
-    for year in years {
-        let Some(version) = latest_version_for_year(data, instrument, year) else {
-            continue;
-        };
-        let rows = data
-            .read_curated_symbol_bars("kr", instrument, year, version)
-            .ok()?;
-        for row in rows {
-            let volume = u64::try_from(row.volume).ok()?;
-            let trading_value = match row.trading_value {
-                Some(value) => Some(u64::try_from(value).ok()?),
-                None => None,
-            };
-            let adj_close = row.close;
-            series.push(DailyBar {
-                instrument_id: row.instrument_id,
-                trading_date: row.trading_date,
-                open: row.open,
-                high: row.high,
-                low: row.low,
-                close: row.close,
-                adj_close,
-                volume,
-                trading_value,
-            });
-        }
-    }
-    if series.is_empty() {
-        return None;
-    }
-    series.sort_by_key(|bar| bar.trading_date);
-    Some(series)
-}
-
-fn read_strategy_panel(
-    data: &ReadOnlyDataRoot,
-    instruments: &BTreeSet<InstrumentId>,
-) -> StrategyPanel {
-    let mut bars: BTreeMap<InstrumentId, Vec<DailyBar>> = BTreeMap::new();
-    for instrument in instruments {
-        if let Some(series) = read_instrument_bars(data, instrument) {
-            bars.insert(instrument.clone(), series);
-        }
-    }
-    StrategyPanel { bars }
-}
-
-fn common_trading_sessions(
-    panel: &StrategyPanel,
-    instruments: &[InstrumentId],
-) -> Vec<TradingDate> {
-    let mut intersection: Option<BTreeSet<TradingDate>> = None;
-    for instrument in instruments {
-        let Some(series) = panel.bars.get(instrument) else {
-            return Vec::new();
-        };
-        let dates: BTreeSet<TradingDate> = series.iter().map(|bar| bar.trading_date).collect();
-        intersection = Some(match intersection {
-            None => dates,
-            Some(previous) => previous.intersection(&dates).copied().collect(),
-        });
-    }
-    intersection
-        .map(|dates| dates.into_iter().collect())
-        .unwrap_or_default()
-}
-
-fn monthly_inflow_dates(
-    eval_dates: &[TradingDate],
-    monthly_inflow_krw: i64,
-) -> BTreeSet<TradingDate> {
-    let mut inflow_dates = BTreeSet::new();
-    if monthly_inflow_krw <= 0 {
-        return inflow_dates;
-    }
-    let mut seen_months: BTreeSet<(i32, u32)> = BTreeSet::new();
-    for date in eval_dates {
-        let naive = date.as_naive();
-        if seen_months.insert((naive.year(), naive.month())) {
-            inflow_dates.insert(*date);
-        }
-    }
-    inflow_dates
-}
-
-fn map_simulation_error(error: RegistryError) -> ApiError {
-    match error {
-        RegistryError::UnknownStrategy(_) | RegistryError::NotRustBuiltin(_) => {
-            ApiError::bad_request(
-                "STRATEGY_NOT_SIMULATABLE",
-                "strategy is not a supported rust builtin",
-            )
-        }
-        _ => ApiError::bad_request(
-            "SIMULATION_FAILED",
-            "simulation failed for the requested inputs",
-        ),
-    }
-}
-
-fn map_compare_error(error: RegistryError) -> ApiError {
-    match error {
-        RegistryError::InvalidPanel("missing risk-free benchmark bars") => ApiError::not_found(
-            "BENCHMARK_DATA_NOT_FOUND",
-            "risk-free benchmark curated data is not available",
-        ),
-        RegistryError::InvalidPanel("no ready strategies to compare") => ApiError::not_found(
-            "STRATEGY_DATA_NOT_FOUND",
-            "no strategies have curated data available",
-        ),
-        RegistryError::InvalidPanel("common date range is empty") => ApiError::bad_request(
-            "EMPTY_RANGE",
-            "no common trading sessions in requested range",
-        ),
-        RegistryError::InvalidValue(message)
-            if message.contains("strategy comparison supports at most") =>
-        {
-            ApiError::bad_request(
-                "INVALID_COMPARE_REQUEST",
-                "too many strategies requested for comparison",
-            )
-        }
-        _ => ApiError::bad_request(
-            "COMPARISON_FAILED",
-            "strategy comparison failed for the requested inputs",
-        ),
     }
 }
 
@@ -1218,8 +1015,9 @@ async fn etf11_simulations(
             "only rust builtin strategies can be simulated",
         ));
     }
+    strategy_service::verify_registered_strategy_universe(&row, &definition)?;
 
-    let mut profile = account_profile_from_id(&req.profile_id)
+    let mut profile = strategy_service::account_profile_from_id(&req.profile_id)
         .ok_or_else(|| ApiError::bad_request("INVALID_PROFILE", "unknown account profile"))?;
     if let Some(value) = req.initial_capital_krw {
         if value <= 0 {
@@ -1255,46 +1053,23 @@ async fn etf11_simulations(
         .list_instrument_catalog()
         .await
         .map_err(|_| ApiError::internal())?;
-    let tax_classes = tax_classes_for_catalog(&catalog);
+    let tax_classes = strategy_service::tax_classes_for_catalog(&catalog)?;
     let data = state.data.clone();
     let response_strategy_id = definition.strategy_id.clone();
     let simulation_strategy_id = definition.strategy_id.clone();
     let allowed_universe = definition.allowed_universe.clone();
     let profile_id = profile.id.clone();
 
-    let result = tokio::task::spawn_blocking(move || -> Result<SimulationResult, ApiError> {
-        let instruments: BTreeSet<InstrumentId> = allowed_universe.iter().cloned().collect();
-        let panel = read_strategy_panel(&data, &instruments);
-        if allowed_universe
-            .iter()
-            .any(|instrument| panel.bars.get(instrument).is_none_or(Vec::is_empty))
-        {
-            return Err(ApiError::not_found(
-                "ETF11_DATA_NOT_FOUND",
-                "curated panel data is not available for the strategy universe",
-            ));
-        }
-        let eval_dates: Vec<TradingDate> = common_trading_sessions(&panel, &allowed_universe)
-            .into_iter()
-            .filter(|date| start.is_none_or(|value| *date >= value))
-            .filter(|date| end.is_none_or(|value| *date <= value))
-            .collect();
-        if eval_dates.is_empty() {
-            return Err(ApiError::bad_request(
-                "EMPTY_RANGE",
-                "no trading sessions in requested range",
-            ));
-        }
-        let inflow_dates = monthly_inflow_dates(&eval_dates, profile.monthly_inflow_krw);
-        simulate_builtin_strategy(
+    let result = tokio::task::spawn_blocking(move || {
+        strategy_service::run_builtin_simulation(
+            &data,
             &simulation_strategy_id,
-            &panel,
-            &eval_dates,
-            &inflow_dates,
+            &allowed_universe,
             &profile,
             &tax_classes,
+            start,
+            end,
         )
-        .map_err(map_simulation_error)
     })
     .await
     .map_err(|_| ApiError::internal())??;
@@ -1335,7 +1110,7 @@ async fn strategy_compare(
     require_csrf(&headers, &ctx)?;
     let req = parse_json_body(body)?;
 
-    let mut profile = account_profile_from_id(&req.profile_id)
+    let mut profile = strategy_service::account_profile_from_id(&req.profile_id)
         .ok_or_else(|| invalid_compare_request("unknown account profile"))?;
     if let Some(capital) = req.initial_capital_krw {
         if capital <= 0 {
@@ -1362,13 +1137,20 @@ async fn strategy_compare(
             "start_date must not be after end_date",
         ));
     }
-    if let Some(requested) = &req.strategy_ids
-        && requested.len() > MAX_COMPARE_STRATEGIES
-    {
-        return Err(invalid_compare_request(
-            "strategy comparison supports at most 12 strategies",
-        ));
-    }
+    let explicit_ids = match req.strategy_ids {
+        Some(ids) if !ids.is_empty() => {
+            let mut seen = BTreeSet::new();
+            let deduplicated: Vec<String> = ids
+                .into_iter()
+                .filter(|strategy_id| seen.insert(strategy_id.clone()))
+                .collect();
+            if deduplicated.len() > MAX_COMPARE_STRATEGIES {
+                return Err(strategy_service::too_many_strategies_error());
+            }
+            Some(deduplicated)
+        }
+        _ => None,
+    };
 
     let registry_rows = state
         .store
@@ -1380,30 +1162,21 @@ async fn strategy_compare(
         .list_instrument_catalog()
         .await
         .map_err(|_| ApiError::internal())?;
-    let tax_classes = tax_classes_for_catalog(&catalog);
+    let tax_classes = strategy_service::tax_classes_for_catalog(&catalog)?;
 
-    let requested_ids: Vec<String> = match req.strategy_ids {
-        Some(ids) if !ids.is_empty() => {
-            let mut seen = BTreeSet::new();
-            ids.into_iter()
-                .filter(|strategy_id| seen.insert(strategy_id.clone()))
-                .collect()
-        }
-        _ => registry_rows
+    let requested_ids: Vec<String> = match explicit_ids {
+        Some(ids) => ids,
+        None => registry_rows
             .iter()
             .filter(|row| row.engine_kind == StrategyEngineKind::RustBuiltin.as_str())
-            .take(MAX_COMPARE_STRATEGIES)
             .map(|row| row.strategy_id.clone())
             .collect(),
     };
 
-    let status_by_id: BTreeMap<String, String> = registry_rows
-        .iter()
-        .map(|row| (row.strategy_id.clone(), row.status.clone()))
-        .collect();
     let mut pre_skipped: Vec<SkippedStrategy> = Vec::new();
     let mut candidate_ids: Vec<String> = Vec::new();
     let mut instruments: BTreeSet<InstrumentId> = BTreeSet::new();
+    let mut metadata_overrides = BTreeMap::new();
     for strategy_id in &requested_ids {
         let Some(row) = registry_rows
             .iter()
@@ -1411,26 +1184,28 @@ async fn strategy_compare(
         else {
             pre_skipped.push(SkippedStrategy {
                 strategy_id: strategy_id.clone(),
-                reason: "UNKNOWN_STRATEGY".to_owned(),
+                reason: SkipReason::UnknownStrategy,
             });
             continue;
         };
         let Ok(definition) = row.to_definition() else {
             pre_skipped.push(SkippedStrategy {
                 strategy_id: strategy_id.clone(),
-                reason: "NOT_RUST_BUILTIN".to_owned(),
+                reason: SkipReason::InvalidDefinition,
             });
             continue;
         };
         if definition.engine_kind != StrategyEngineKind::RustBuiltin {
             pre_skipped.push(SkippedStrategy {
                 strategy_id: strategy_id.clone(),
-                reason: "NOT_RUST_BUILTIN".to_owned(),
+                reason: SkipReason::NotRustBuiltin,
             });
             continue;
         }
+        strategy_service::verify_registered_strategy_universe(row, &definition)?;
+        instruments.extend(definition.allowed_universe.iter().cloned());
+        metadata_overrides.insert(strategy_id.clone(), definition);
         candidate_ids.push(strategy_id.clone());
-        instruments.extend(definition.allowed_universe);
     }
     if candidate_ids.is_empty() {
         return Err(ApiError::not_found(
@@ -1446,38 +1221,24 @@ async fn strategy_compare(
     let include_walk_forward = req.include_walk_forward.unwrap_or(true);
     let candidate_ids_for_task = candidate_ids.clone();
     let profile_for_task = profile.clone();
-    let mut report =
-        tokio::task::spawn_blocking(move || -> Result<StrategyComparisonReport, ApiError> {
-            let panel = read_strategy_panel(&data, &instruments);
-            if panel
-                .bars
-                .get(&benchmark)
-                .is_none_or(|bars| bars.is_empty())
-            {
-                return Err(ApiError::not_found(
-                    "BENCHMARK_DATA_NOT_FOUND",
-                    "risk-free benchmark curated data is not available",
-                ));
-            }
-            compare_builtin_strategies(
-                &candidate_ids_for_task,
-                &panel,
-                &profile_for_task,
-                &tax_classes,
-                start,
-                end,
-                include_walk_forward,
-            )
-            .map_err(map_compare_error)
-        })
-        .await
-        .map_err(|_| ApiError::internal())??;
+    let metadata_overrides_for_task = metadata_overrides;
+    let mut report = tokio::task::spawn_blocking(move || {
+        strategy_service::run_strategy_comparison(
+            &data,
+            &candidate_ids_for_task,
+            &metadata_overrides_for_task,
+            &benchmark,
+            &instruments,
+            &profile_for_task,
+            &tax_classes,
+            start,
+            end,
+            include_walk_forward,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
 
-    for row in &mut report.rows {
-        if let Some(status) = status_by_id.get(&row.strategy_id) {
-            row.status = status.clone();
-        }
-    }
     let mut skipped = pre_skipped;
     skipped.append(&mut report.skipped_strategies);
     report.skipped_strategies = skipped;
@@ -3351,6 +3112,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::Request;
+    use chrono::Datelike;
     use lagrange_core::domain::{KR_ETF_CORE_INSTRUMENTS, Secret, StockMembershipState};
     use lagrange_core::registry::{builtin_instrument_catalog, builtin_strategy_definitions};
     use tempfile::TempDir;
@@ -5847,5 +5609,186 @@ mod tests {
             assert!(row["seed_1m"]["cap_500k_compatible"].is_boolean());
             assert!(row["seed_1m"]["cap_750k_compatible"].is_boolean());
         }
+    }
+
+    #[tokio::test]
+    async fn simulation_and_compare_return_409_on_db_universe_hash_mismatch() {
+        let store = Arc::new(MockStore::new(false));
+        let mut tampered = store
+            .state
+            .lock()
+            .unwrap()
+            .strategy_registry
+            .iter()
+            .find(|row| row.strategy_id == "vol_target_global_kr")
+            .cloned()
+            .unwrap();
+        tampered.allowed_universe_sha256 = format!("sha256:{}", "f".repeat(64));
+        store.add_strategy(tampered);
+        let (state, _dir) = build_test_state(store);
+        let router = build_router(state);
+        let (cookie, csrf) = login(&router, current_step()).await;
+
+        let response = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/etf11/simulations",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "strategy_id": "vol_target_global_kr",
+                    "profile_id": "isa_15bp_buf200"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(response).await["code"], "UNIVERSE_MISMATCH");
+
+        let response = router
+            .oneshot(request(
+                "POST",
+                "/api/v1/strategies/compare",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "strategy_ids": ["vol_target_global_kr"],
+                    "profile_id": "isa_15bp_buf200"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(response).await["code"], "UNIVERSE_MISMATCH");
+    }
+
+    #[tokio::test]
+    async fn simulation_and_compare_return_500_on_corrupt_catalog_tax_class() {
+        let store = Arc::new(MockStore::new(false));
+        {
+            let mut state = store.state.lock().unwrap();
+            let row = state
+                .instrument_catalog
+                .iter_mut()
+                .find(|row| row.instrument_id == "069500.KRX")
+                .unwrap();
+            row.tax_class = "NOT_A_VALID_TAX_CLASS".to_owned();
+        }
+        let (state, _dir) = build_test_state(store);
+        let router = build_router(state);
+        let (cookie, csrf) = login(&router, current_step()).await;
+
+        let response = router
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/etf11/simulations",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "strategy_id": "vol_target_global_kr",
+                    "profile_id": "isa_15bp_buf200"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response_json(response).await["code"], "INTERNAL_ERROR");
+
+        let response = router
+            .oneshot(request(
+                "POST",
+                "/api/v1/strategies/compare",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "strategy_ids": ["vol_target_global_kr"],
+                    "profile_id": "isa_15bp_buf200"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response_json(response).await["code"], "INTERNAL_ERROR");
+    }
+
+    #[tokio::test]
+    async fn read_strategy_panel_returns_500_on_corrupt_parquet() {
+        let store = Arc::new(MockStore::new(false));
+        let dir = TempDir::new().unwrap();
+        let partition = dir
+            .path()
+            .join("curated/bars/market=kr/symbol=069500.KRX/year=2024/version=1");
+        std::fs::create_dir_all(&partition).unwrap();
+        std::fs::write(partition.join("bars.parquet"), b"not a parquet file").unwrap();
+        let state = build_test_state_at(store, dir.path());
+        let router = build_router(state);
+        let (cookie, csrf) = login(&router, current_step()).await;
+
+        let response = router
+            .oneshot(request(
+                "POST",
+                "/api/v1/etf11/simulations",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "strategy_id": "buy_and_hold",
+                    "profile_id": "kr_individual_buf200"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response_json(response).await["code"], "INTERNAL_ERROR");
+    }
+
+    #[tokio::test]
+    async fn strategies_compare_deduplicates_explicit_ids_before_cap() {
+        let store = Arc::new(MockStore::new(false));
+        let dir = TempDir::new().unwrap();
+        write_synthetic_curated_bars(
+            dir.path(),
+            &["132030.KRX", "143850.KRX", "305080.KRX", "153130.KRX"],
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+        );
+        let state = build_test_state_at(store, dir.path());
+        let router = build_router(state);
+        let (cookie, csrf) = login(&router, current_step()).await;
+
+        let mut strategy_ids = vec![
+            "vol_target_global_kr".to_owned(),
+            "vol_target_global_kr".to_owned(),
+        ];
+        for index in 0..(MAX_COMPARE_STRATEGIES - 1) {
+            strategy_ids.push(format!("unknown_{index}"));
+        }
+        assert_eq!(strategy_ids.len(), MAX_COMPARE_STRATEGIES + 1);
+        let response = router
+            .oneshot(request(
+                "POST",
+                "/api/v1/strategies/compare",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "strategy_ids": strategy_ids,
+                    "profile_id": "isa_15bp_buf200",
+                    "include_walk_forward": false
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = response_json(response).await;
+        assert_eq!(value["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(value["rows"][0]["strategy_id"], "vol_target_global_kr");
+        let skipped = value["skipped_strategies"].as_array().unwrap();
+        assert_eq!(skipped.len(), MAX_COMPARE_STRATEGIES - 1);
+        assert!(
+            skipped
+                .iter()
+                .all(|item| item["reason"] == "UNKNOWN_STRATEGY")
+        );
     }
 }

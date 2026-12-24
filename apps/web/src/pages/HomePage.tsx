@@ -42,6 +42,7 @@ import {
   PROFILES,
   type Locale,
   type StrategyOptionLike,
+  groupStrategiesByFamily,
   profileLabel,
   reasonCodeText,
   reasonText,
@@ -62,19 +63,10 @@ function StrategySelectOptions({
   options: readonly StrategyOptionLike[];
   locale: Locale;
 }) {
-  const groups = new Map<string, StrategyOptionLike[]>();
-  for (const option of options) {
-    const family = option.strategy_family ?? "ETF11_BASELINE";
-    const group = groups.get(family);
-    if (group) {
-      group.push(option);
-    } else {
-      groups.set(family, [option]);
-    }
-  }
+  const groups = groupStrategiesByFamily(options);
   return (
     <>
-      {[...groups.entries()].map(([family, items]) => (
+      {groups.map(({ family, options: items }) => (
         <optgroup key={family} label={strategyFamilyLabel(locale, family)}>
           {items.map((item) => (
             <option key={item.strategy_id} value={item.strategy_id}>
@@ -295,6 +287,14 @@ export function HomePage() {
           </div>
         </div>
       </Panel>
+
+      {strategies.error !== null && !strategies.loading && (
+        <ErrorNotice
+          message={describeError(locale, strategies.error)}
+          onRetry={strategies.reload}
+          retryLabel={t(locale, "common.retry")}
+        />
+      )}
 
       <div className="tabs-row">
         <Tabs<HomeTab>
@@ -684,7 +684,11 @@ export function HomePage() {
       )}
 
       {tab === "compare" && (
-        <StrategyComparePanel strategies={strategies.data ?? []} />
+        <StrategyComparePanel
+          strategies={strategies.data ?? []}
+          strategiesError={strategies.error}
+          onRetryStrategies={strategies.reload}
+        />
       )}
     </div>
   );

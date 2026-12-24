@@ -81,7 +81,7 @@ describe("auth and CSRF", () => {
         metrics: {
           cagr: "0.12",
           sharpe: 1.1,
-          max_drawdown: "-0.08",
+          max_drawdown: "0.08",
           ending_nav: "12000000.0",
           total_costs: "15000",
           total_tax_paid: "25000",
@@ -239,7 +239,7 @@ describe("zod response contracts", () => {
           cagr: "0.123",
           annualized_volatility: "0.15",
           sharpe: 1.25,
-          max_drawdown: "-0.08",
+          max_drawdown: "0.08",
           ending_nav: "12345678.9",
           total_costs: "1000.5",
           total_tax_paid: "2000",
@@ -674,7 +674,7 @@ describe("zod response contracts", () => {
               cagr: 0.12,
               sharpe: 1.1,
               excess_sharpe: null,
-              max_drawdown: -0.08,
+              max_drawdown: 0.08,
               calmar: null,
               turnover: 0.5,
               total_costs: 12_000,
@@ -696,7 +696,7 @@ describe("zod response contracts", () => {
               total_folds: 2,
               positive_excess_sharpe_folds: 1,
               median_fold_cagr: null,
-              worst_fold_mdd: -0.11,
+              worst_fold_mdd: 0.11,
               folds: [
                 {
                   fold_index: 0,
@@ -704,7 +704,7 @@ describe("zod response contracts", () => {
                   test_end_date: "2023-09-27",
                   cagr: 0.05,
                   excess_sharpe: null,
-                  max_drawdown: -0.11,
+                  max_drawdown: 0.11,
                   turnover: 0.4,
                   total_tax_paid: 5_000,
                   mean_lot_quantization_l1_drag: 0.02,
@@ -722,7 +722,7 @@ describe("zod response contracts", () => {
               cagr: 0.1,
               sharpe: 0.9,
               excess_sharpe: 0.5,
-              max_drawdown: -0.09,
+              max_drawdown: 0.09,
               calmar: 1.2,
               turnover: 0.6,
               total_costs: 11_000,
@@ -775,6 +775,10 @@ describe("zod response contracts", () => {
     expect(response.rows[0]?.walk_forward?.median_fold_cagr).toBeNull();
     expect(response.rows[0]?.walk_forward?.folds[0]?.excess_sharpe).toBeNull();
     expect(response.rows[0]?.seed_1m.lot_drag_warning).toBe(true);
+    expect(response.rows[0]?.full_period.max_drawdown).toBe(0.08);
+    expect(response.rows[0]?.walk_forward?.worst_fold_mdd).toBe(0.11);
+    expect(response.rows[0]?.walk_forward?.folds[0]?.max_drawdown).toBe(0.11);
+    expect(response.rows[1]?.full_period.max_drawdown).toBe(0.09);
     expect(response.rows[1]?.walk_forward).toBeNull();
     expect(response.rows[1]?.status).toBe("VTS_ELIGIBLE");
   });
@@ -799,7 +803,7 @@ describe("zod response contracts", () => {
         metrics: {
           cagr: 0.1,
           sharpe: 0.9,
-          max_drawdown: -0.05,
+          max_drawdown: 0.05,
           ending_nav: 11_000_000,
           total_costs: 1_000,
           total_tax_paid: 2_000,

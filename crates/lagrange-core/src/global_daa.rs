@@ -299,14 +299,13 @@ fn build_contexts<'a>(
                 "missing required global DAA universe instrument",
             ))?;
         let end = series.partition_point(|bar| bar.trading_date <= as_of);
-        let as_of_bar = end
+        let last_bar = end
             .checked_sub(1)
             .and_then(|index| series.get(index))
-            .filter(|bar| bar.trading_date == as_of)
             .ok_or(RegistryError::InvalidPanel(
-                "global DAA panel has no bar for the requested as-of date",
+                "global DAA panel has no bar on or before the requested as-of date",
             ))?;
-        let whole = as_of_bar.close.amount().with_scale(0)?;
+        let whole = last_bar.close.amount().with_scale(0)?;
         let close_krw = i64::try_from(whole.bits())
             .map_err(|_| RegistryError::InvalidPanel("close price is out of range"))?;
         contexts.push(SymbolContext {
@@ -337,7 +336,11 @@ fn indices_for(
         .collect()
 }
 
-fn apply_all_cash(outcome: &mut StrategyOutcome, factor_name: &str, invalid: &[bool]) {
+fn apply_all_cash(
+    outcome: &mut StrategyOutcome,
+    portfolio_factor: &str,
+    item_factors: &[Option<&str>],
+) {
     outcome
         .weights_ppm
         .iter_mut()
@@ -352,19 +355,28 @@ fn apply_all_cash(outcome: &mut StrategyOutcome, factor_name: &str, invalid: &[b
         make_reason(ReasonCode::AllCashNoEligible, []),
         make_reason(
             ReasonCode::ExcludedMandatoryFactorNull,
-            [("factor", factor_name.to_owned())],
+            [("factor", portfolio_factor.to_owned())],
         ),
     ];
     for (index, reasons) in outcome.item_reasons.iter_mut().enumerate() {
-        *reasons = if invalid.get(index).copied().unwrap_or(false) {
-            vec![make_reason(
+        *reasons = match item_factors.get(index).copied().flatten() {
+            Some(factor) => vec![make_reason(
                 ReasonCode::ExcludedMandatoryFactorNull,
-                [("factor", factor_name.to_owned())],
-            )]
-        } else {
-            vec![not_selected_reason()]
+                [("factor", factor.to_owned())],
+            )],
+            None => vec![not_selected_reason()],
         };
     }
+}
+
+fn all_cash_outcome(
+    count: usize,
+    portfolio_factor: &str,
+    item_factors: &[Option<&str>],
+) -> StrategyOutcome {
+    let mut outcome = StrategyOutcome::empty(count);
+    apply_all_cash(&mut outcome, portfolio_factor, item_factors);
+    outcome
 }
 
 fn build_vaa(
@@ -383,9 +395,11 @@ fn build_vaa(
         .map(|score| !score.is_some_and(|value| value.is_finite()))
         .collect::<Vec<_>>();
     if invalid.iter().any(|missing| *missing) {
-        let mut outcome = StrategyOutcome::empty(count);
-        apply_all_cash(&mut outcome, "momentum_13612w", &invalid);
-        return Ok(outcome);
+        let item_factors = invalid
+            .iter()
+            .map(|missing| missing.then_some("momentum_13612w"))
+            .collect::<Vec<_>>();
+        return Ok(all_cash_outcome(count, "momentum_13612w", &item_factors));
     }
     let scores = raw_scores
         .into_iter()
@@ -462,29 +476,23 @@ fn build_baa(
     let canary_missing = raw_momentum.iter().any(Option::is_none);
     let sma_missing = raw_sma.iter().any(Option::is_none);
     if canary_missing || sma_missing {
-        let factor_name = if canary_missing {
+        let mut item_factors = vec![None; count];
+        for (position, &index) in canary.iter().enumerate() {
+            if raw_momentum[position].is_none() {
+                item_factors[index] = Some("momentum_13612w");
+            }
+        }
+        for (index, score) in raw_sma.iter().enumerate() {
+            if score.is_none() && item_factors[index].is_none() {
+                item_factors[index] = Some("sma_12_momentum");
+            }
+        }
+        let portfolio_factor = if canary_missing {
             "momentum_13612w"
         } else {
             "sma_12_momentum"
         };
-        let mut invalid = vec![false; count];
-        if canary_missing {
-            for (position, &index) in canary.iter().enumerate() {
-                if raw_momentum[position].is_none() {
-                    invalid[index] = true;
-                }
-            }
-        }
-        if sma_missing {
-            for (index, score) in raw_sma.iter().enumerate() {
-                if score.is_none() {
-                    invalid[index] = true;
-                }
-            }
-        }
-        let mut outcome = StrategyOutcome::empty(count);
-        apply_all_cash(&mut outcome, factor_name, &invalid);
-        return Ok(outcome);
+        return Ok(all_cash_outcome(count, portfolio_factor, &item_factors));
     }
     let momentum = raw_momentum
         .into_iter()
@@ -569,22 +577,43 @@ fn build_baa(
     Ok(outcome)
 }
 
+enum VolTargetFailure {
+    AllCash(&'static str),
+    Registry(RegistryError),
+}
+
+impl From<RegistryError> for VolTargetFailure {
+    fn from(error: RegistryError) -> Self {
+        Self::Registry(error)
+    }
+}
+
 fn build_vol_target(
     contexts: &[SymbolContext<'_>],
     as_of: TradingDate,
 ) -> Result<StrategyOutcome, RegistryError> {
     let count = contexts.len();
-    let all_invalid = vec![true; count];
+    match compute_vol_target(contexts, as_of) {
+        Ok(outcome) => Ok(outcome),
+        Err(VolTargetFailure::AllCash(factor)) => {
+            let item_factors = vec![Some(factor); count];
+            Ok(all_cash_outcome(count, factor, &item_factors))
+        }
+        Err(VolTargetFailure::Registry(error)) => Err(error),
+    }
+}
+
+fn compute_vol_target(
+    contexts: &[SymbolContext<'_>],
+    as_of: TradingDate,
+) -> Result<StrategyOutcome, VolTargetFailure> {
+    let count = contexts.len();
     let Some(common_dates) = common_dates_for_contexts(contexts) else {
-        let mut outcome = StrategyOutcome::empty(count);
-        apply_all_cash(&mut outcome, "vol_60", &all_invalid);
-        return Ok(outcome);
+        return Err(VolTargetFailure::AllCash("vol_60"));
     };
     let last_date = common_dates.last().copied();
     if last_date != Some(as_of) || common_dates.len() < GLOBAL_DAA_VOL_WINDOW + 1 {
-        let mut outcome = StrategyOutcome::empty(count);
-        apply_all_cash(&mut outcome, "vol_60", &all_invalid);
-        return Ok(outcome);
+        return Err(VolTargetFailure::AllCash("vol_60"));
     }
     let window_dates = &common_dates[common_dates.len() - GLOBAL_DAA_VOL_WINDOW - 1..];
     let mut closes_by_asset: Vec<Vec<f64>> = Vec::with_capacity(count);
@@ -596,15 +625,11 @@ fn build_vol_target(
                 .binary_search_by(|bar| bar.trading_date.cmp(&date))
                 .ok();
             let Some(bar) = index.and_then(|index| context.bars.get(index)) else {
-                let mut outcome = StrategyOutcome::empty(count);
-                apply_all_cash(&mut outcome, "vol_60", &all_invalid);
-                return Ok(outcome);
+                return Err(VolTargetFailure::AllCash("vol_60"));
             };
             let price = bar.adj_close.to_f64();
             if !price.is_finite() || price <= 0.0 {
-                let mut outcome = StrategyOutcome::empty(count);
-                apply_all_cash(&mut outcome, "vol_60", &all_invalid);
-                return Ok(outcome);
+                return Err(VolTargetFailure::AllCash("vol_60"));
             }
             closes.push(price);
         }
@@ -615,18 +640,14 @@ fn build_vol_target(
         let Some(vol) = realized_vol_annualized(closes, GLOBAL_DAA_VOL_WINDOW)
             .filter(|value| value.is_finite() && *value > 0.0)
         else {
-            let mut outcome = StrategyOutcome::empty(count);
-            apply_all_cash(&mut outcome, "vol_60", &all_invalid);
-            return Ok(outcome);
+            return Err(VolTargetFailure::AllCash("vol_60"));
         };
         vols.push(vol);
     }
     let inverse = vols.iter().map(|vol| 1.0 / vol).collect::<Vec<_>>();
     let total_inverse = inverse.iter().sum::<f64>();
     if !total_inverse.is_finite() || total_inverse <= 0.0 {
-        let mut outcome = StrategyOutcome::empty(count);
-        apply_all_cash(&mut outcome, "vol_60", &all_invalid);
-        return Ok(outcome);
+        return Err(VolTargetFailure::AllCash("vol_60"));
     }
     let raw_weights = inverse
         .iter()
@@ -638,16 +659,12 @@ fn build_vol_target(
         for (asset, closes) in closes_by_asset.iter().enumerate() {
             let log_return = (closes[step] / closes[step - 1]).ln();
             if !log_return.is_finite() {
-                let mut outcome = StrategyOutcome::empty(count);
-                apply_all_cash(&mut outcome, "port_vol", &all_invalid);
-                return Ok(outcome);
+                return Err(VolTargetFailure::AllCash("port_vol"));
             }
             portfolio_return += raw_weights[asset] * log_return;
         }
         if !portfolio_return.is_finite() {
-            let mut outcome = StrategyOutcome::empty(count);
-            apply_all_cash(&mut outcome, "port_vol", &all_invalid);
-            return Ok(outcome);
+            return Err(VolTargetFailure::AllCash("port_vol"));
         }
         portfolio_returns.push(portfolio_return);
     }
@@ -662,27 +679,25 @@ fn build_vol_target(
         / (GLOBAL_DAA_VOL_WINDOW - 1) as f64;
     let port_vol = variance.max(0.0).sqrt() * 252.0_f64.sqrt();
     if !port_vol.is_finite() || port_vol <= 0.0 {
-        let mut outcome = StrategyOutcome::empty(count);
-        apply_all_cash(&mut outcome, "port_vol", &all_invalid);
-        return Ok(outcome);
+        return Err(VolTargetFailure::AllCash("port_vol"));
     }
     let scale = (GLOBAL_DAA_TARGET_VOL / port_vol).min(1.0);
-    let mut weights_ppm = Vec::with_capacity(count);
-    let mut capped_flags = Vec::with_capacity(count);
+    let mut uncapped_weights = Vec::with_capacity(count);
     for raw_weight in &raw_weights {
         let uncapped = raw_weight * scale;
         if !uncapped.is_finite() || uncapped < 0.0 {
-            let mut outcome = StrategyOutcome::empty(count);
-            apply_all_cash(&mut outcome, "port_vol", &all_invalid);
-            return Ok(outcome);
+            return Err(VolTargetFailure::AllCash("port_vol"));
         }
+        uncapped_weights.push(uncapped);
+    }
+    let mut weights_ppm = Vec::with_capacity(count);
+    let mut capped_flags = Vec::with_capacity(count);
+    for uncapped in uncapped_weights {
         let capped = uncapped > GLOBAL_DAA_MAX_WEIGHT;
         let clamped = uncapped.min(GLOBAL_DAA_MAX_WEIGHT);
         let units = round_f64_half_even_to_units4(clamped)?;
         if units < 0 {
-            let mut outcome = StrategyOutcome::empty(count);
-            apply_all_cash(&mut outcome, "port_vol", &all_invalid);
-            return Ok(outcome);
+            return Err(RegistryError::InvalidValue("negative weight".to_owned()).into());
         }
         let weight = units
             .checked_mul(i64::from(WEIGHT_STEP_PPM))
@@ -712,9 +727,7 @@ fn build_vol_target(
             }
         }
         if !changed {
-            return Err(RegistryError::InvalidValue(
-                "weight sum exceeds scale".to_owned(),
-            ));
+            return Err(RegistryError::InvalidValue("weight sum exceeds scale".to_owned()).into());
         }
     }
     total = weights_ppm
@@ -725,9 +738,7 @@ fn build_vol_target(
         .checked_sub(total)
         .ok_or_else(|| RegistryError::InvalidValue("weight sum exceeds scale".to_owned()))?;
     if cash_ppm < 0 {
-        return Err(RegistryError::InvalidValue(
-            "weight sum exceeds scale".to_owned(),
-        ));
+        return Err(RegistryError::InvalidValue("weight sum exceeds scale".to_owned()).into());
     }
     let mut outcome = StrategyOutcome::empty(count);
     outcome.cash_ppm = u32::try_from(cash_ppm)
@@ -1553,14 +1564,175 @@ mod tests {
                 .all(|item| item.target_weight_ppm.get() == 0)
         );
 
+        let after_last_bar = compute_global_daa_target(
+            GlobalDaaStrategyId::VaaG4Top2Kr,
+            &short_panel,
+            date("2024-01-16"),
+        )
+        .expect("missing exact as-of bar emits all-cash snapshot");
+        assert_eq!(after_last_bar.cash_weight_ppm.get(), 1_000_000);
+        assert_eq!(
+            after_last_bar.portfolio_reasons[0].code,
+            ReasonCode::AllCashNoEligible
+        );
+    }
+
+    #[test]
+    fn missing_exact_as_of_bar_emits_all_cash_and_missing_or_future_symbol_still_errors() {
+        let as_of = date("2024-01-16");
+        let vaa_panel = growth_panel(
+            &full_vaa_growth(true),
+            date("2022-01-01"),
+            date("2024-01-15"),
+        );
+        let vaa = compute_global_daa_target(GlobalDaaStrategyId::VaaG4Top2Kr, &vaa_panel, as_of)
+            .expect("missing as_of bar emits snapshot");
+        assert_eq!(vaa.cash_weight_ppm.get(), 1_000_000);
+        assert!(
+            vaa.items
+                .iter()
+                .all(|item| item.target_weight_ppm.get() == 0)
+        );
+        assert_eq!(vaa.portfolio_reasons[0].code, ReasonCode::AllCashNoEligible);
+        assert_eq!(
+            vaa.portfolio_reasons[1].code,
+            ReasonCode::ExcludedMandatoryFactorNull
+        );
+        let last_close_krw = vaa_panel.bars[&instrument("143850.KRX")]
+            .last()
+            .expect("last bar")
+            .close
+            .amount()
+            .with_scale(0)
+            .expect("whole")
+            .bits();
+        assert_eq!(item(&vaa, "143850.KRX").close_krw, last_close_krw as i64);
+
+        let baa_panel = growth_panel(
+            &full_baa_growth(true),
+            date("2022-01-01"),
+            date("2024-01-15"),
+        );
+        let baa =
+            compute_global_daa_target(GlobalDaaStrategyId::BaaG4Top3Kr, &baa_panel, as_of).unwrap();
+        assert_eq!(baa.cash_weight_ppm.get(), 1_000_000);
+        assert_eq!(baa.portfolio_reasons[0].code, ReasonCode::AllCashNoEligible);
+        assert_eq!(
+            baa.portfolio_reasons[1].code,
+            ReasonCode::ExcludedMandatoryFactorNull
+        );
+
+        let (vol_panel_data, vol_last) = vol_panel([&|_| 0.001, &|_| 0.001, &|_| 0.001], 80);
+        let vol_as_of = vol_last.checked_add_days(1).unwrap();
+        let vol = compute_global_daa_target(
+            GlobalDaaStrategyId::VolTargetGlobalKr,
+            &vol_panel_data,
+            vol_as_of,
+        )
+        .unwrap();
+        assert_eq!(vol.cash_weight_ppm.get(), 1_000_000);
+        assert_eq!(vol.portfolio_reasons[0].code, ReasonCode::AllCashNoEligible);
+        assert_eq!(
+            vol.portfolio_reasons[1].code,
+            ReasonCode::ExcludedMandatoryFactorNull
+        );
+        assert_eq!(
+            vol.portfolio_reasons[1]
+                .params
+                .get("factor")
+                .map(String::as_str),
+            Some("vol_60")
+        );
+
+        let mut missing_symbol_bars = vaa_panel.bars.clone();
+        missing_symbol_bars.remove(&instrument("143850.KRX"));
+        let missing_symbol_panel = StrategyPanel::new(missing_symbol_bars).unwrap();
         assert!(matches!(
             compute_global_daa_target(
                 GlobalDaaStrategyId::VaaG4Top2Kr,
-                &short_panel,
-                date("2024-01-16")
+                &missing_symbol_panel,
+                date("2024-01-15")
             ),
             Err(RegistryError::InvalidPanel(_))
         ));
+
+        let future_panel = growth_panel(
+            &full_vaa_growth(true),
+            date("2024-02-01"),
+            date("2024-03-01"),
+        );
+        assert!(matches!(
+            compute_global_daa_target(
+                GlobalDaaStrategyId::VaaG4Top2Kr,
+                &future_panel,
+                date("2024-01-15")
+            ),
+            Err(RegistryError::InvalidPanel(_))
+        ));
+    }
+
+    #[test]
+    fn baa_tags_each_missing_item_with_its_actual_missing_factor() {
+        let as_of = date("2024-01-15");
+        let mut bars = growth_panel(
+            &full_baa_growth(true),
+            date("2022-01-01"),
+            date("2024-01-31"),
+        )
+        .bars;
+        let canary = instrument("143850.KRX");
+        bars.get_mut(&canary)
+            .unwrap()
+            .retain(|bar| bar.trading_date < as_of);
+        let non_canary = instrument("069500.KRX");
+        let recent = growth_panel(
+            &[("069500.KRX", 0.05)],
+            date("2023-12-01"),
+            date("2024-01-31"),
+        );
+        bars.insert(non_canary.clone(), recent.bars[&non_canary].clone());
+        let panel = StrategyPanel::new(bars).unwrap();
+        let snapshot =
+            compute_global_daa_target(GlobalDaaStrategyId::BaaG4Top3Kr, &panel, as_of).unwrap();
+        assert_eq!(snapshot.cash_weight_ppm.get(), 1_000_000);
+        assert_eq!(
+            snapshot.portfolio_reasons[0].code,
+            ReasonCode::AllCashNoEligible
+        );
+        let factor = |symbol: &str| {
+            item(&snapshot, symbol).reasons[0]
+                .params
+                .get("factor")
+                .map(String::as_str)
+        };
+        assert_eq!(
+            item(&snapshot, "143850.KRX").reasons[0].code,
+            ReasonCode::ExcludedMandatoryFactorNull
+        );
+        assert_eq!(factor("143850.KRX"), Some("momentum_13612w"));
+        assert_eq!(
+            item(&snapshot, "069500.KRX").reasons[0].code,
+            ReasonCode::ExcludedMandatoryFactorNull
+        );
+        assert_eq!(factor("069500.KRX"), Some("sma_12_momentum"));
+    }
+
+    #[test]
+    fn universe_constants_are_sorted_unions_of_sleeve_constants() {
+        fn union(groups: &[&[&'static str]]) -> Vec<&'static str> {
+            let mut set = std::collections::BTreeSet::new();
+            for group in groups {
+                for symbol in *group {
+                    set.insert(*symbol);
+                }
+            }
+            set.into_iter().collect::<Vec<_>>()
+        }
+        assert_eq!(VAA_UNIVERSE.to_vec(), union(&[&G4_CANARY, &C3_DEFENSIVE]));
+        assert_eq!(
+            BAA_UNIVERSE.to_vec(),
+            union(&[&G4_CANARY, &BAA_OFFENSIVE, &BAA_DEFENSIVE])
+        );
     }
 
     #[test]

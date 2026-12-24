@@ -70,14 +70,6 @@ pub async fn apply_strategy_platform_migration(pool: &PgPool) -> Result<(), DbEr
     Ok(())
 }
 
-/// Applies `0003_global_daa_pack.sql` as the `migrator` role.
-pub async fn apply_global_daa_pack_migration(pool: &PgPool) -> Result<(), DbError> {
-    sqlx::raw_sql(GLOBAL_DAA_PACK_SCHEMA_SQL)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 /// Applies all migrations sequentially on a fresh database. Safe to re-run
 /// when any migration is already present. Each migration and its
 /// `schema_migrations` record commit in one transaction.

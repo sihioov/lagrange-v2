@@ -7,18 +7,20 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc, Weekday};
 use lagrange_core::domain::{ContentHash, InstrumentId, TradingDate, UtcTimestamp};
-use lagrange_store::db::{DbError, InstrumentCatalogRow, PgAppRepo};
+use lagrange_store::db::{CollectorRunRow, DbError, InstrumentCatalogRow, PgAppRepo};
 use lagrange_store::parquet::{
     CuratedBarRow, ReadOnlyDataRoot, WritableDataRoot, bars_partition_path,
 };
 use lagrange_store::raw::RawBatchWrite;
+use uuid::Uuid;
 
 use crate::catchup::{
-    CatchupError, KsdActionClass, ParsedBar, confirmed_etf11_as_of, curated_row_to_daily,
-    detect_stock_v2_overlap_conflict, inspect_ksd_actions, latest_version, parse_kis_daily_bars,
-    parsed_to_curated_row, write_curated_rows_for_version,
+    CatchupError, KsdActionClass, ParsedBar, confirmed_etf11_as_of, error_run_fields,
+    inspect_ksd_actions, latest_version, merge_and_write_curated_rows, parse_kis_daily_bars,
 };
 use crate::kis_read::{HttpTransport, KisReadClient};
+
+const MAX_CALENDAR_STALENESS_DAYS: i64 = 14;
 
 /// Repository surface required by the backfill orchestrator.
 #[async_trait]
@@ -31,6 +33,22 @@ pub trait BackfillStore: Send + Sync {
         &self,
         before_or_on: NaiveDate,
     ) -> Result<Option<NaiveDate>, DbError>;
+
+    async fn start_collector_run(
+        &self,
+        scope: &str,
+        from_date: Option<NaiveDate>,
+        to_date: Option<NaiveDate>,
+    ) -> Result<CollectorRunRow, DbError>;
+
+    async fn finish_collector_run(
+        &self,
+        run_id: Uuid,
+        status: &str,
+        kis_get_count: i32,
+        ksd_halt_code: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Result<CollectorRunRow, DbError>;
 }
 
 #[async_trait]
@@ -48,6 +66,34 @@ impl BackfillStore for PgAppRepo {
         } else {
             PgAppRepo::previous_open_trading_date(self, before_or_on).await
         }
+    }
+
+    async fn start_collector_run(
+        &self,
+        scope: &str,
+        from_date: Option<NaiveDate>,
+        to_date: Option<NaiveDate>,
+    ) -> Result<CollectorRunRow, DbError> {
+        PgAppRepo::start_collector_run(self, scope, from_date, to_date).await
+    }
+
+    async fn finish_collector_run(
+        &self,
+        run_id: Uuid,
+        status: &str,
+        kis_get_count: i32,
+        ksd_halt_code: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Result<CollectorRunRow, DbError> {
+        PgAppRepo::finish_collector_run(
+            self,
+            run_id,
+            status,
+            kis_get_count,
+            ksd_halt_code,
+            error_code,
+        )
+        .await
     }
 }
 
@@ -90,6 +136,51 @@ where
     S: BackfillStore,
     T: HttpTransport,
 {
+    let run = store
+        .start_collector_run(
+            "ETF11",
+            Some(request.from.as_naive()),
+            request.to.map(|date| date.as_naive()),
+        )
+        .await?;
+    let start_get_count = client.kis_get_count();
+    match run_backfill_etf_inner(root, store, client, request, now_utc).await {
+        Ok(summary) => {
+            let get_count = i32::try_from(summary.kis_get_count).unwrap_or(i32::MAX);
+            store
+                .finish_collector_run(run.run_id, "SUCCEEDED", get_count, None, None)
+                .await?;
+            Ok(summary)
+        }
+        Err(error) => {
+            let get_count = i32::try_from(client.kis_get_count().saturating_sub(start_get_count))
+                .unwrap_or(i32::MAX);
+            let (status, halt_code, error_code) = error_run_fields(&error);
+            let _ = store
+                .finish_collector_run(
+                    run.run_id,
+                    status,
+                    get_count,
+                    halt_code.as_deref(),
+                    error_code.as_deref(),
+                )
+                .await;
+            Err(error)
+        }
+    }
+}
+
+async fn run_backfill_etf_inner<S, T>(
+    root: &WritableDataRoot,
+    store: &S,
+    client: &KisReadClient<T>,
+    request: BackfillRequest,
+    now_utc: DateTime<Utc>,
+) -> Result<BackfillSummary, CatchupError>
+where
+    S: BackfillStore,
+    T: HttpTransport,
+{
     let instrument = InstrumentId::parse_flexible_krx(&request.symbol)?;
     let symbol = instrument.canonical();
     let catalog = store.list_instrument_catalog().await?;
@@ -110,14 +201,13 @@ where
     let to = match request.to {
         Some(to) => to,
         None => {
-            let mut candidate = confirmed_etf11_as_of(now_utc);
-            if let Some(open_date) = store
-                .previous_open_trading_date(candidate.as_naive())
-                .await?
-            {
-                candidate = TradingDate::from_naive(open_date);
-            }
-            candidate
+            let confirmed = confirmed_etf11_as_of(now_utc);
+            let candidate = confirmed.as_naive();
+            let previous = fresh_previous_open(
+                store.previous_open_trading_date(candidate).await?,
+                candidate,
+            );
+            previous.map(TradingDate::from_naive).unwrap_or(confirmed)
         }
     };
     if from > to {
@@ -126,10 +216,11 @@ where
 
     let from_date = from.as_naive();
     let to_date = to.as_naive();
-    let effective_final_end = match store.previous_open_trading_date(to_date).await? {
-        Some(open_date) if open_date >= from_date => open_date,
-        _ => clamp_weekend_back(to_date),
-    };
+    let effective_final_end =
+        match fresh_previous_open(store.previous_open_trading_date(to_date).await?, to_date) {
+            Some(open_date) if open_date >= from_date => open_date,
+            _ => clamp_weekend_back(to_date),
+        };
     let from_year = from_date.year();
     let to_year = to_date.year();
     let start_get_count = client.kis_get_count();
@@ -205,21 +296,6 @@ where
             ));
         }
 
-        let incoming_daily = parsed_by_date
-            .values()
-            .map(|(bar, _)| bar.as_daily_bar())
-            .collect::<Result<Vec<_>, _>>()?;
-        let existing_daily = existing
-            .iter()
-            .map(curated_row_to_daily)
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(date) = detect_stock_v2_overlap_conflict(&existing_daily, &incoming_daily) {
-            return Err(CatchupError::OverlapChanged {
-                symbol: symbol.clone(),
-                date,
-            });
-        }
-
         if reference_body.is_none() {
             let reference = client.fetch_reference_price(&instrument).await?;
             reference_body = Some(reference.body);
@@ -237,31 +313,15 @@ where
         };
         let batch_id = entry.batch_id.to_string();
         let ingested_at = UtcTimestamp::now();
-
-        let mut by_date = existing
-            .into_iter()
-            .map(|row| (row.trading_date, row))
-            .collect::<BTreeMap<_, _>>();
-        let mut added_count = 0usize;
-        for (bar, raw_hash) in parsed_by_date.values() {
-            if by_date.contains_key(&bar.trading_date) {
-                continue;
-            }
-            by_date.insert(
-                bar.trading_date,
-                parsed_to_curated_row(bar, raw_hash.clone(), &batch_id, ingested_at)?,
-            );
-            added_count += 1;
-        }
-        if added_count > 0 {
-            let year_rows = by_date.into_values().collect::<Vec<_>>();
-            let current_version =
-                latest_version(root.as_read_only().root(), &instrument, year)?.unwrap_or(0);
-            let next_version = current_version
-                .checked_add(1)
-                .ok_or(CatchupError::Arithmetic)?;
-            write_curated_rows_for_version(root, &instrument, next_version, &year_rows)?;
-        }
+        let incoming = parsed_by_date.into_values().collect::<Vec<_>>();
+        let added_count = merge_and_write_curated_rows(
+            root,
+            &instrument,
+            existing,
+            &incoming,
+            &batch_id,
+            ingested_at,
+        )?;
         years_fetched += 1;
         rows_written += added_count;
     }
@@ -275,6 +335,12 @@ where
         years_skipped,
         rows_written,
         kis_get_count,
+    })
+}
+
+fn fresh_previous_open(previous: Option<NaiveDate>, target: NaiveDate) -> Option<NaiveDate> {
+    previous.filter(|open_date| {
+        *open_date <= target && (target - *open_date).num_days() <= MAX_CALENDAR_STALENESS_DAYS
     })
 }
 
@@ -302,7 +368,7 @@ fn year_is_complete(
     let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
         return false;
     };
-    let first_threshold = cmp::min(year_end, year_start + ChronoDuration::days(10));
+    let first_threshold = cmp::min(year_end, year_start + ChronoDuration::days(14));
     if first.trading_date.as_naive() > first_threshold {
         return false;
     }
@@ -311,7 +377,12 @@ fn year_is_complete(
     } else {
         cmp::max(year_start, year_end - ChronoDuration::days(10))
     };
-    last.trading_date.as_naive() >= last_threshold
+    if last.trading_date.as_naive() < last_threshold {
+        return false;
+    }
+    !rows.windows(2).any(|pair| {
+        (pair[1].trading_date.as_naive() - pair[0].trading_date.as_naive()).num_days() > 14
+    })
 }
 
 fn clamp_weekend_back(mut date: NaiveDate) -> NaiveDate {
@@ -333,7 +404,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::catchup::load_latest_curated_rows;
+    use crate::catchup::{load_latest_curated_rows, write_curated_rows_for_version};
     use crate::kis_read::{
         HttpMethod, KIS_ACTION_SPECS, ReadChannel, SafeHttpRequest, SafeHttpResponse, TOKEN_PATH,
         TransportError,
@@ -483,6 +554,7 @@ mod tests {
     struct MockStore {
         catalog: Vec<InstrumentCatalogRow>,
         calendar: Vec<NaiveDate>,
+        runs: Mutex<Vec<CollectorRunRow>>,
     }
 
     impl MockStore {
@@ -495,7 +567,12 @@ mod tests {
                     })
                     .collect(),
                 calendar: Vec::new(),
+                runs: Mutex::new(Vec::new()),
             }
+        }
+
+        fn runs(&self) -> Vec<CollectorRunRow> {
+            self.runs.lock().expect("runs lock").clone()
         }
     }
 
@@ -515,6 +592,49 @@ mod tests {
                 .rev()
                 .copied()
                 .find(|date| *date <= before_or_on))
+        }
+
+        async fn start_collector_run(
+            &self,
+            scope: &str,
+            from_date: Option<NaiveDate>,
+            to_date: Option<NaiveDate>,
+        ) -> Result<CollectorRunRow, DbError> {
+            let row = CollectorRunRow {
+                run_id: Uuid::new_v4(),
+                scope: scope.to_owned(),
+                from_date,
+                to_date,
+                status: "RUNNING".to_owned(),
+                kis_get_count: 0,
+                ksd_halt_code: None,
+                error_code: None,
+                started_at: Utc::now(),
+                finished_at: None,
+            };
+            self.runs.lock().expect("runs lock").push(row.clone());
+            Ok(row)
+        }
+
+        async fn finish_collector_run(
+            &self,
+            run_id: Uuid,
+            status: &str,
+            kis_get_count: i32,
+            ksd_halt_code: Option<&str>,
+            error_code: Option<&str>,
+        ) -> Result<CollectorRunRow, DbError> {
+            let mut runs = self.runs.lock().expect("runs lock");
+            let row = runs
+                .iter_mut()
+                .find(|row| row.run_id == run_id)
+                .ok_or(DbError::NotFound)?;
+            row.status = status.to_owned();
+            row.kis_get_count = kis_get_count;
+            row.ksd_halt_code = ksd_halt_code.map(str::to_owned);
+            row.error_code = error_code.map(str::to_owned);
+            row.finished_at = Some(Utc::now());
+            Ok(row.clone())
         }
     }
 
@@ -669,6 +789,12 @@ mod tests {
         assert_eq!(summary.years_fetched, 10);
         assert_eq!(summary.years_skipped, 0);
         assert_eq!(summary.kis_get_count, 111);
+        let runs = store.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].scope, "ETF11");
+        assert_eq!(runs[0].status, "SUCCEEDED");
+        assert_eq!(runs[0].kis_get_count, summary.kis_get_count as i32);
+        assert!(runs[0].finished_at.is_some());
         assert!(summary.kis_get_count <= 125);
         let recorded = observer.recorded();
         assert_eq!(
@@ -811,6 +937,12 @@ mod tests {
                 ref symbol,
             } if symbol == "305080"
         ));
+        let runs = store.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "HALTED_KSD");
+        assert_eq!(runs[0].ksd_halt_code.as_deref(), Some("BONUS_ISSUE"));
+        assert_eq!(runs[0].error_code.as_deref(), Some("BONUS_ISSUE"));
+        assert!(runs[0].finished_at.is_some());
         assert_eq!(
             latest_version(writer.as_read_only().root(), &instrument, 2020).expect("2020 version"),
             Some(1)
@@ -924,5 +1056,121 @@ mod tests {
         assert!(matches!(error, CatchupError::InvalidInput("date_range")));
         assert!(observer.recorded().is_empty());
         assert_eq!(client.kis_get_count(), 0);
+    }
+
+    #[test]
+    fn year_is_complete_rejects_interior_may_to_nov_gap() {
+        let instrument = InstrumentId::parse("304660.KRX").expect("instrument");
+        let mut dates = Vec::new();
+        for (start, end) in [
+            (naive_date(2024, 1, 2), naive_date(2024, 5, 31)),
+            (naive_date(2024, 11, 1), naive_date(2024, 12, 31)),
+        ] {
+            let mut day = start;
+            while day <= end {
+                if !matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
+                    dates.push(day);
+                }
+                day += ChronoDuration::days(1);
+            }
+        }
+        let rows = dates
+            .into_iter()
+            .map(|day| curated_row_for_mock(&instrument, day, 10_000, 1_000))
+            .collect::<Vec<_>>();
+        assert!(!year_is_complete(
+            &rows,
+            naive_date(2024, 1, 1),
+            naive_date(2024, 12, 31),
+            false,
+            naive_date(2024, 12, 31)
+        ));
+        let complete_rows = mock_weekday_bars(naive_date(2024, 1, 1), naive_date(2024, 12, 31))
+            .into_iter()
+            .map(|(day, price, volume)| curated_row_for_mock(&instrument, day, price, volume))
+            .collect::<Vec<_>>();
+        assert!(year_is_complete(
+            &complete_rows,
+            naive_date(2024, 1, 1),
+            naive_date(2024, 12, 31),
+            false,
+            naive_date(2024, 12, 31)
+        ));
+    }
+
+    #[test]
+    fn fresh_previous_open_ignores_stale_and_future_calendar_dates() {
+        let target = naive_date(2026, 12, 24);
+        assert_eq!(
+            fresh_previous_open(Some(naive_date(2026, 12, 24)), target),
+            Some(naive_date(2026, 12, 24))
+        );
+        assert_eq!(
+            fresh_previous_open(Some(naive_date(2026, 12, 10)), target),
+            Some(naive_date(2026, 12, 10))
+        );
+        assert_eq!(
+            fresh_previous_open(Some(naive_date(2026, 12, 9)), target),
+            None
+        );
+        assert_eq!(
+            fresh_previous_open(Some(naive_date(2026, 12, 25)), target),
+            None
+        );
+        assert_eq!(fresh_previous_open(None, target), None);
+    }
+
+    #[tokio::test]
+    async fn stale_trading_calendar_beyond_14_days_is_ignored_for_default_to() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = WritableDataRoot::open(dir.path()).expect("open");
+        let mut store = MockStore::with_catalog(&[("305080.KRX", true, "KIS_READ_DAILY_KSD")]);
+        store.calendar = vec![naive_date(2020, 1, 2)];
+        let transport = MockTransport::new();
+        let client = mock_client(transport);
+        let request = BackfillRequest::new("305080", trading_date(2026, 12, 20), None);
+        let summary = run_backfill_etf(&writer, &store, &client, request, fixed_now())
+            .await
+            .expect("stale calendar should be ignored");
+        assert_eq!(summary.to, trading_date(2026, 12, 24));
+        assert_eq!(store.runs()[0].status, "SUCCEEDED");
+    }
+
+    #[tokio::test]
+    async fn backfill_refetches_year_with_interior_gap_instead_of_skipping() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = WritableDataRoot::open(dir.path()).expect("open");
+        let instrument = InstrumentId::parse("304660.KRX").expect("instrument");
+        let rows = mock_weekday_bars(naive_date(2024, 1, 1), naive_date(2024, 12, 31))
+            .into_iter()
+            .filter(|(day, _, _)| {
+                let month = day.month();
+                !(6..=10).contains(&month)
+            })
+            .map(|(day, price, volume)| curated_row_for_mock(&instrument, day, price, volume))
+            .collect::<Vec<_>>();
+        write_curated_rows_for_version(&writer, &instrument, 1, &rows).expect("seed gap year");
+        assert_eq!(
+            latest_version(writer.as_read_only().root(), &instrument, 2024).expect("version"),
+            Some(1)
+        );
+        let store = MockStore::with_catalog(&[("304660.KRX", true, "KIS_READ_DAILY_KSD")]);
+        let transport = MockTransport::new();
+        let client = mock_client(transport);
+        let request = BackfillRequest::new(
+            "304660",
+            trading_date(2024, 1, 1),
+            Some(trading_date(2024, 12, 31)),
+        );
+        let summary = run_backfill_etf(&writer, &store, &client, request, fixed_now())
+            .await
+            .expect("gap year should be fetched");
+        assert_eq!(summary.years_fetched, 1);
+        assert_eq!(summary.years_skipped, 0);
+        assert!(summary.rows_written > 0);
+        assert_eq!(
+            latest_version(writer.as_read_only().root(), &instrument, 2024).expect("version"),
+            Some(2)
+        );
     }
 }

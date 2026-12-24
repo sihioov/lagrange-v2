@@ -1,10 +1,12 @@
-import type {
-  ProfileId,
-  StockCondition,
-  StockState,
-  StrategyFamily,
-  StrategyId,
-  StrategyStatus,
+import {
+  STRATEGY_FAMILY_ORDER,
+  type ProfileId,
+  type SkipReason,
+  type StockCondition,
+  type StockState,
+  type StrategyFamily,
+  type StrategyId,
+  type StrategyStatus,
 } from "./api/schemas";
 
 export type Locale = "ko" | "en";
@@ -91,6 +93,15 @@ const ko = {
   "errors.BENCHMARK_DATA_NOT_FOUND": "무위험 벤치마크(153130.KRX) Curated 데이터가 없어 비교할 수 없습니다.",
   "errors.STRATEGY_DATA_NOT_FOUND": "비교 가능한 Curated 데이터가 준비된 전략이 없습니다.",
   "errors.STRATEGY_NOT_SIMULATABLE": "이 전략은 Rust 내장 엔진이 아니어서 시뮬레이션할 수 없습니다.",
+  "errors.COMPARISON_FAILED": "전략 비교를 계산하지 못했습니다. 입력 조건을 확인하세요.",
+  "errors.SIMULATION_FAILED": "시뮬레이션을 계산하지 못했습니다. 입력 조건을 확인하세요.",
+  "errors.ETF11_DATA_NOT_FOUND": "ETF11 Curated 데이터를 찾을 수 없습니다.",
+  "errors.EMPTY_RANGE": "선택한 기간에 공통 거래 세션이 없습니다.",
+  "errors.INVALID_DATE": "날짜는 YYYY-MM-DD 형식이어야 합니다.",
+  "errors.INVALID_PROFILE": "지원하지 않는 계좌 프로필입니다.",
+  "errors.INVALID_STRATEGY": "등록되지 않았거나 사용할 수 없는 전략입니다.",
+  "errors.UNIVERSE_MISMATCH": "요청한 종목이 전략의 허용 유니버스와 일치하지 않습니다.",
+  "errors.INVALID_DEFINITION": "전략 정의가 올바르지 않습니다.",
   "errors.FORBIDDEN_CREDENTIAL_KEY": "요청에 자격증명·계좌번호 키가 포함되어 거부되었습니다.",
   "errors.UNIVERSE_LIMIT_REACHED": "활성 종목 상한(100종목)에 도달했습니다.",
   "errors.STOCK_ALREADY_EXISTS": "이미 등록된 종목입니다.",
@@ -272,6 +283,7 @@ const ko = {
   "compare.skipReason.UNKNOWN_STRATEGY": "미등록 전략",
   "compare.skipReason.NOT_RUST_BUILTIN": "Rust 내장 엔진 아님",
   "compare.skipReason.MISSING_CURATED_BARS": "Curated 데이터 부족",
+  "compare.skipReason.INVALID_DEFINITION": "전략 정의 오류",
 
   "execution.title": "주문 집행 및 대사",
   "execution.subtitle": "KIS VTS 모의계좌와 무자격증명 수동 live_journal을 분리해 운영합니다.",
@@ -702,6 +714,15 @@ const en: Record<MessageKey, string> = {
   "errors.BENCHMARK_DATA_NOT_FOUND": "Risk-free benchmark (153130.KRX) curated data is not available for comparison.",
   "errors.STRATEGY_DATA_NOT_FOUND": "No strategies with curated data are ready to compare.",
   "errors.STRATEGY_NOT_SIMULATABLE": "This strategy is not a Rust builtin and cannot be simulated.",
+  "errors.COMPARISON_FAILED": "Strategy comparison could not be calculated. Check the inputs.",
+  "errors.SIMULATION_FAILED": "Simulation could not be calculated. Check the inputs.",
+  "errors.ETF11_DATA_NOT_FOUND": "ETF11 curated data was not found.",
+  "errors.EMPTY_RANGE": "No common trading sessions exist in the selected range.",
+  "errors.INVALID_DATE": "Date must use the YYYY-MM-DD format.",
+  "errors.INVALID_PROFILE": "Unsupported account profile.",
+  "errors.INVALID_STRATEGY": "Unknown or unavailable strategy.",
+  "errors.UNIVERSE_MISMATCH": "Requested symbols do not match the strategy's allowed universe.",
+  "errors.INVALID_DEFINITION": "Invalid strategy definition.",
   "errors.FORBIDDEN_CREDENTIAL_KEY": "Request rejected: credential or account keys are not allowed.",
   "errors.UNIVERSE_LIMIT_REACHED": "Active stock limit (100) reached.",
   "errors.STOCK_ALREADY_EXISTS": "This stock is already registered.",
@@ -883,6 +904,7 @@ const en: Record<MessageKey, string> = {
   "compare.skipReason.UNKNOWN_STRATEGY": "Unknown strategy",
   "compare.skipReason.NOT_RUST_BUILTIN": "Not a Rust builtin",
   "compare.skipReason.MISSING_CURATED_BARS": "Missing curated bars",
+  "compare.skipReason.INVALID_DEFINITION": "Invalid strategy definition",
 
   "execution.title": "Order execution & reconciliation",
   "execution.subtitle": "The KIS VTS mock account and credential-free manual live_journal are separated.",
@@ -1331,6 +1353,40 @@ export interface StrategyOptionLike {
   status?: StrategyStatus;
 }
 
+export interface StrategyFamilyGroup {
+  family: StrategyFamily;
+  options: StrategyOptionLike[];
+}
+
+export function groupStrategiesByFamily(
+  options: readonly StrategyOptionLike[],
+): StrategyFamilyGroup[] {
+  const grouped = new Map<StrategyFamily, StrategyOptionLike[]>();
+  for (const option of options) {
+    const family = option.strategy_family ?? "ETF11_BASELINE";
+    const group = grouped.get(family);
+    if (group) {
+      group.push(option);
+    } else {
+      grouped.set(family, [option]);
+    }
+  }
+  const ordered: StrategyFamilyGroup[] = [];
+  for (const family of STRATEGY_FAMILY_ORDER) {
+    const group = grouped.get(family);
+    if (group && group.length > 0) {
+      ordered.push({ family, options: group });
+      grouped.delete(family);
+    }
+  }
+  for (const [family, group] of grouped.entries()) {
+    if (group.length > 0) {
+      ordered.push({ family, options: group });
+    }
+  }
+  return ordered;
+}
+
 export const FALLBACK_STRATEGY_OPTIONS: readonly StrategyOptionLike[] =
   STRATEGIES.map((strategy_id) => ({
     strategy_id,
@@ -1384,19 +1440,19 @@ export function strategyDescription(locale: Locale, id: string): string {
   return isMessageKey(key) ? t(locale, key) : id;
 }
 
-export function strategyFamilyLabel(locale: Locale, family: string): string {
-  const key = `family.${family}`;
-  return isMessageKey(key) ? t(locale, key) : family;
+export function strategyFamilyLabel(locale: Locale, family: StrategyFamily): string {
+  const key: MessageKey = `family.${family}`;
+  return t(locale, key);
 }
 
-export function strategyStatusLabel(locale: Locale, status: string): string {
-  const key = `strategyStatus.${status}`;
-  return isMessageKey(key) ? t(locale, key) : status;
+export function strategyStatusLabel(locale: Locale, status: StrategyStatus): string {
+  const key: MessageKey = `strategyStatus.${status}`;
+  return t(locale, key);
 }
 
-export function skipReasonLabel(locale: Locale, reason: string): string {
-  const key = `compare.skipReason.${reason}`;
-  return isMessageKey(key) ? t(locale, key) : reason;
+export function skipReasonLabel(locale: Locale, reason: SkipReason): string {
+  const key: MessageKey = `compare.skipReason.${reason}`;
+  return t(locale, key);
 }
 
 export function profileLabel(locale: Locale, id: ProfileId): string {

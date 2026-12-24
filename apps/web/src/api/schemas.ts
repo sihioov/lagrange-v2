@@ -53,6 +53,8 @@ export const strategyFamilySchema = z.enum([
   "AI_SIGNAL",
 ]);
 export type StrategyFamily = z.infer<typeof strategyFamilySchema>;
+export const STRATEGY_FAMILY_ORDER: readonly StrategyFamily[] =
+  strategyFamilySchema.options;
 
 export const strategyStatusSchema = z.enum([
   "RESEARCH",
@@ -313,8 +315,21 @@ export type SimulationResponse = z.infer<typeof simulationResponseSchema>;
 // Strategy comparison (walk-forward + 1M seed sensitivity)
 // ---------------------------------------------------------------------------
 
+export const MAX_COMPARE_STRATEGIES = 12;
+
+export const skipReasonSchema = z.enum([
+  "UNKNOWN_STRATEGY",
+  "NOT_RUST_BUILTIN",
+  "MISSING_CURATED_BARS",
+  "INVALID_DEFINITION",
+]);
+export type SkipReason = z.infer<typeof skipReasonSchema>;
+
 export const strategyCompareRequestSchema = z.object({
-  strategy_ids: z.array(registeredStrategyIdSchema).max(12).optional(),
+  strategy_ids: z
+    .array(registeredStrategyIdSchema)
+    .max(MAX_COMPARE_STRATEGIES)
+    .optional(),
   profile_id: profileIdSchema,
   initial_capital_krw: z.number().int().positive().optional(),
   start_date: isoDate.optional(),
@@ -325,7 +340,7 @@ export type StrategyCompareRequest = z.infer<typeof strategyCompareRequestSchema
 
 export const skippedStrategySchema = z.object({
   strategy_id: registeredStrategyIdSchema,
-  reason: z.string().min(1),
+  reason: skipReasonSchema,
 });
 export type SkippedStrategy = z.infer<typeof skippedStrategySchema>;
 

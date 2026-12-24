@@ -1,5 +1,6 @@
 mod auth;
 mod routes;
+mod strategy_service;
 
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};

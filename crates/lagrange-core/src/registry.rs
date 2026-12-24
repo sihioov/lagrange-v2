@@ -34,6 +34,16 @@ pub enum RegistryError {
     NotCollectible,
     #[error("invalid strategy panel: {0}")]
     InvalidPanel(&'static str),
+    #[error("missing risk-free benchmark bars")]
+    MissingBenchmark,
+    #[error("no ready strategies to compare")]
+    NoReadyStrategies,
+    #[error("common date range is empty")]
+    EmptyCommonRange,
+    #[error("strategy comparison supports at most {max} strategies")]
+    TooManyStrategies { max: usize },
+    #[error("strategy universe mismatch for {strategy_id}")]
+    UniverseMismatch { strategy_id: String },
     #[error("invalid external signal: {0}")]
     InvalidExternalSignal(String),
     #[error("external signal target snapshot hash mismatch")]

@@ -34,10 +34,19 @@ pub const WALK_FORWARD_WARMUP_MONTHS: u32 = 36;
 pub const WALK_FORWARD_FOLD_MONTHS: i32 = 12;
 pub const WALK_FORWARD_MIN_SESSIONS: usize = 200;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SkipReason {
+    UnknownStrategy,
+    NotRustBuiltin,
+    MissingCuratedBars,
+    InvalidDefinition,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkippedStrategy {
     pub strategy_id: String,
-    pub reason: String,
+    pub reason: SkipReason,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -111,12 +120,7 @@ pub struct StrategyComparisonReport {
     pub rows: Vec<StrategyComparisonRow>,
 }
 
-/// Annualized Sharpe ratio of daily strategy returns in excess of the risk-free
-/// benchmark (`153130.KRX`) close-to-close return.
-pub fn excess_sharpe_vs_benchmark(
-    daily_records: &[DailyRecord],
-    benchmark_bars: &[DailyBar],
-) -> Option<f64> {
+fn benchmark_close_index(benchmark_bars: &[DailyBar]) -> Option<BTreeMap<TradingDate, f64>> {
     let mut closes = BTreeMap::new();
     for bar in benchmark_bars {
         let close = bar.close.to_f64();
@@ -125,6 +129,13 @@ pub fn excess_sharpe_vs_benchmark(
         }
         closes.insert(bar.trading_date, close);
     }
+    Some(closes)
+}
+
+fn excess_sharpe_vs_benchmark_with_closes(
+    daily_records: &[DailyRecord],
+    closes: &BTreeMap<TradingDate, f64>,
+) -> Option<f64> {
     let mut excess = Vec::with_capacity(daily_records.len().saturating_sub(1));
     for index in 1..daily_records.len() {
         let previous_date = daily_records[index - 1].session_date;
@@ -159,9 +170,30 @@ pub fn excess_sharpe_vs_benchmark(
     result.is_finite().then_some(result)
 }
 
+/// Annualized Sharpe ratio of daily strategy returns in excess of the risk-free
+/// benchmark (`153130.KRX`) close-to-close return.
+pub fn excess_sharpe_vs_benchmark(
+    daily_records: &[DailyRecord],
+    benchmark_bars: &[DailyBar],
+) -> Option<f64> {
+    let closes = benchmark_close_index(benchmark_bars)?;
+    excess_sharpe_vs_benchmark_with_closes(daily_records, &closes)
+}
+
 pub fn calmar_ratio(cagr: f64, max_drawdown: f64) -> Option<f64> {
     if max_drawdown < 0.0 && cagr.is_finite() && max_drawdown.is_finite() {
         let result = cagr / max_drawdown.abs();
+        result.is_finite().then_some(result)
+    } else {
+        None
+    }
+}
+
+/// Calmar ratio from a positive drawdown magnitude (for example `0.30` for a
+/// 30% peak-to-trough drawdown).
+pub fn calmar_ratio_from_magnitude(cagr: f64, max_drawdown_magnitude: f64) -> Option<f64> {
+    if max_drawdown_magnitude > 0.0 && cagr.is_finite() && max_drawdown_magnitude.is_finite() {
+        let result = cagr / max_drawdown_magnitude;
         result.is_finite().then_some(result)
     } else {
         None
@@ -504,7 +536,7 @@ fn run_walk_forward(
     common_sessions: &[TradingDate],
     profile: &AccountProfile,
     tax_classes: &BTreeMap<InstrumentId, TaxClass>,
-    benchmark_bars: &[DailyBar],
+    benchmark_closes: &BTreeMap<TradingDate, f64>,
 ) -> Result<WalkForwardSummary, RegistryError> {
     let mut folds = Vec::new();
     for (fold_index, (_test_start, fold_dates)) in walk_forward_fold_dates(common_sessions)
@@ -522,7 +554,7 @@ fn run_walk_forward(
             profile,
             tax_classes,
         )?;
-        let excess_sharpe = excess_sharpe_vs_benchmark(&result.daily, benchmark_bars);
+        let excess_sharpe = excess_sharpe_vs_benchmark_with_closes(&result.daily, benchmark_closes);
         folds.push(WalkForwardFold {
             fold_index,
             test_start_date,
@@ -554,10 +586,10 @@ fn run_walk_forward(
 fn full_period_metrics(
     metrics: &SimulationMetrics,
     result_daily: &[DailyRecord],
-    benchmark_bars: &[DailyBar],
+    benchmark_closes: &BTreeMap<TradingDate, f64>,
 ) -> StrategyFullPeriodMetrics {
-    let excess_sharpe = excess_sharpe_vs_benchmark(result_daily, benchmark_bars);
-    let calmar = calmar_ratio(metrics.cagr, -metrics.max_drawdown);
+    let excess_sharpe = excess_sharpe_vs_benchmark_with_closes(result_daily, benchmark_closes);
+    let calmar = calmar_ratio_from_magnitude(metrics.cagr, metrics.max_drawdown);
     StrategyFullPeriodMetrics {
         cagr: metrics.cagr,
         sharpe: metrics.sharpe,
@@ -575,6 +607,7 @@ fn full_period_metrics(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compare_builtin_strategies(
     strategy_ids: &[String],
     panel: &StrategyPanel,
@@ -583,52 +616,75 @@ pub fn compare_builtin_strategies(
     start_date: Option<TradingDate>,
     end_date: Option<TradingDate>,
     include_walk_forward: bool,
+    metadata_overrides: Option<&BTreeMap<String, StrategyDefinition>>,
 ) -> Result<StrategyComparisonReport, RegistryError> {
     panel.validate()?;
     let registry = StrategyRegistry::builtin();
-    let raw_requested_ids = if strategy_ids.is_empty() {
+    let explicit_ids = !strategy_ids.is_empty();
+    let raw_requested_ids = if explicit_ids {
+        strategy_ids.to_vec()
+    } else {
         builtin_strategy_definitions()
             .into_iter()
             .map(|definition| definition.strategy_id)
             .collect::<Vec<_>>()
-    } else {
-        strategy_ids.to_vec()
     };
     let mut seen_ids = BTreeSet::new();
     let requested_ids = raw_requested_ids
         .into_iter()
         .filter(|id| seen_ids.insert(id.clone()))
         .collect::<Vec<_>>();
-    if requested_ids.len() > MAX_COMPARE_STRATEGIES {
-        return Err(RegistryError::InvalidValue(format!(
-            "strategy comparison supports at most {MAX_COMPARE_STRATEGIES} strategies"
-        )));
+    if explicit_ids && requested_ids.len() > MAX_COMPARE_STRATEGIES {
+        return Err(RegistryError::TooManyStrategies {
+            max: MAX_COMPARE_STRATEGIES,
+        });
     }
     let benchmark_id = InstrumentId::parse(RISK_FREE_BENCHMARK_SYMBOL)?;
     let benchmark_bars = panel
         .bars
         .get(&benchmark_id)
         .filter(|bars| !bars.is_empty())
-        .ok_or(RegistryError::InvalidPanel(
-            "missing risk-free benchmark bars",
-        ))?;
+        .ok_or(RegistryError::MissingBenchmark)?;
+    let benchmark_closes = benchmark_close_index(benchmark_bars).unwrap_or_default();
     let mut skipped_strategies = Vec::new();
     let mut ready_definitions = Vec::new();
     for strategy_id in &requested_ids {
-        let Some(definition) = registry.definition(strategy_id) else {
+        let Some(core_definition) = registry.definition(strategy_id) else {
             skipped_strategies.push(SkippedStrategy {
                 strategy_id: strategy_id.clone(),
-                reason: "UNKNOWN_STRATEGY".to_owned(),
+                reason: SkipReason::UnknownStrategy,
             });
             continue;
         };
-        if definition.engine_kind != StrategyEngineKind::RustBuiltin {
-            skipped_strategies.push(SkippedStrategy {
-                strategy_id: strategy_id.clone(),
-                reason: "NOT_RUST_BUILTIN".to_owned(),
-            });
-            continue;
-        }
+        let definition = match metadata_overrides.and_then(|overrides| overrides.get(strategy_id)) {
+            Some(override_definition) => {
+                if override_definition.engine_kind != StrategyEngineKind::RustBuiltin {
+                    skipped_strategies.push(SkippedStrategy {
+                        strategy_id: strategy_id.clone(),
+                        reason: SkipReason::NotRustBuiltin,
+                    });
+                    continue;
+                }
+                if override_definition.allowed_universe_sha256()
+                    != core_definition.allowed_universe_sha256()
+                {
+                    return Err(RegistryError::UniverseMismatch {
+                        strategy_id: strategy_id.clone(),
+                    });
+                }
+                override_definition.clone()
+            }
+            None => {
+                if core_definition.engine_kind != StrategyEngineKind::RustBuiltin {
+                    skipped_strategies.push(SkippedStrategy {
+                        strategy_id: strategy_id.clone(),
+                        reason: SkipReason::NotRustBuiltin,
+                    });
+                    continue;
+                }
+                core_definition.clone()
+            }
+        };
         let missing_bars = definition.allowed_universe.iter().any(|instrument| {
             panel
                 .bars
@@ -638,16 +694,17 @@ pub fn compare_builtin_strategies(
         if missing_bars {
             skipped_strategies.push(SkippedStrategy {
                 strategy_id: strategy_id.clone(),
-                reason: "MISSING_CURATED_BARS".to_owned(),
+                reason: SkipReason::MissingCuratedBars,
             });
             continue;
         }
-        ready_definitions.push(definition.clone());
+        ready_definitions.push(definition);
+        if !explicit_ids && ready_definitions.len() >= MAX_COMPARE_STRATEGIES {
+            break;
+        }
     }
     if ready_definitions.is_empty() {
-        return Err(RegistryError::InvalidPanel(
-            "no ready strategies to compare",
-        ));
+        return Err(RegistryError::NoReadyStrategies);
     }
     let mut common_dates: Option<BTreeSet<TradingDate>> = None;
     for definition in &ready_definitions {
@@ -677,7 +734,7 @@ pub fn compare_builtin_strategies(
         .filter(|date| end_date.is_none_or(|end| *date <= end))
         .collect::<Vec<_>>();
     if common_dates.is_empty() {
-        return Err(RegistryError::InvalidPanel("common date range is empty"));
+        return Err(RegistryError::EmptyCommonRange);
     }
     let common_start_date = common_dates[0];
     let common_end_date = *common_dates.last().expect("common dates are non-empty");
@@ -693,7 +750,7 @@ pub fn compare_builtin_strategies(
             tax_classes,
         )?;
         let full_period =
-            full_period_metrics(&full_result.metrics, &full_result.daily, benchmark_bars);
+            full_period_metrics(&full_result.metrics, &full_result.daily, &benchmark_closes);
         let mut seed_profile = profile.clone();
         seed_profile.initial_capital_krw = SEED_1M_KRW;
         seed_profile.monthly_inflow_krw = 0;
@@ -728,7 +785,7 @@ pub fn compare_builtin_strategies(
                 &common_dates,
                 profile,
                 tax_classes,
-                benchmark_bars,
+                &benchmark_closes,
             )?)
         } else {
             None
@@ -873,6 +930,16 @@ mod tests {
         assert_eq!(calmar_ratio(0.12, f64::NEG_INFINITY), None);
     }
 
+    #[test]
+    fn calmar_ratio_from_magnitude_requires_positive_drawdown() {
+        assert_eq!(calmar_ratio_from_magnitude(0.12, 0.30), Some(0.4));
+        assert_eq!(calmar_ratio_from_magnitude(-0.05, 0.25), Some(-0.2));
+        assert_eq!(calmar_ratio_from_magnitude(0.12, 0.0), None);
+        assert_eq!(calmar_ratio_from_magnitude(0.12, -0.30), None);
+        assert_eq!(calmar_ratio_from_magnitude(f64::NAN, 0.30), None);
+        assert_eq!(calmar_ratio_from_magnitude(0.12, f64::INFINITY), None);
+    }
+
     fn business_days(start: (i32, u32, u32), end: (i32, u32, u32)) -> Vec<TradingDate> {
         let mut current =
             NaiveDate::from_ymd_opt(start.0, start.1, start.2).expect("valid start date");
@@ -973,6 +1040,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .expect("comparison succeeds");
         let elapsed = started.elapsed();
@@ -1086,6 +1154,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .expect("mutated comparison succeeds");
         for (baseline_row, mutated_row) in report.rows.iter().zip(&mutated_report.rows) {
@@ -1097,5 +1166,145 @@ mod tests {
                 fold_end, baseline_row.strategy_id
             );
         }
+    }
+
+    #[test]
+    fn compare_rejects_too_many_explicit_ids_only_after_dedup() {
+        let panel = synthetic_15_symbol_panel();
+        let tax_classes = builtin_tax_classes();
+        let profile = AccountProfile::kr_individual_buf200();
+        let unique: Vec<String> = (0..=MAX_COMPARE_STRATEGIES)
+            .map(|index| format!("strategy_{index}"))
+            .collect();
+        let error = compare_builtin_strategies(
+            &unique,
+            &panel,
+            &profile,
+            &tax_classes,
+            None,
+            None,
+            false,
+            None,
+        )
+        .expect_err("over cap must fail");
+        assert!(matches!(
+            error,
+            RegistryError::TooManyStrategies { max } if max == MAX_COMPARE_STRATEGIES
+        ));
+
+        let mut deduplicated = unique[..MAX_COMPARE_STRATEGIES].to_vec();
+        deduplicated.push(deduplicated[0].clone());
+        let error = compare_builtin_strategies(
+            &deduplicated,
+            &panel,
+            &profile,
+            &tax_classes,
+            None,
+            None,
+            false,
+            None,
+        )
+        .expect_err("all unknown strategies are not ready");
+        assert!(matches!(error, RegistryError::NoReadyStrategies));
+    }
+
+    #[test]
+    fn compare_reports_typed_missing_benchmark_and_empty_range() {
+        let tax_classes = builtin_tax_classes();
+        let profile = AccountProfile::kr_individual_buf200();
+        let empty_panel = StrategyPanel::new(BTreeMap::new()).expect("empty panel");
+        let error = compare_builtin_strategies(
+            &["vol_target_global_kr".to_owned()],
+            &empty_panel,
+            &profile,
+            &tax_classes,
+            None,
+            None,
+            false,
+            None,
+        )
+        .expect_err("missing benchmark must be typed");
+        assert!(matches!(error, RegistryError::MissingBenchmark));
+
+        let panel = synthetic_15_symbol_panel();
+        let error = compare_builtin_strategies(
+            &["vol_target_global_kr".to_owned()],
+            &panel,
+            &profile,
+            &tax_classes,
+            Some(date("2030-01-01")),
+            None,
+            false,
+            None,
+        )
+        .expect_err("empty common range must be typed");
+        assert!(matches!(error, RegistryError::EmptyCommonRange));
+    }
+
+    #[test]
+    fn compare_uses_authoritative_metadata_override_and_rejects_universe_drift() {
+        let panel = synthetic_15_symbol_panel();
+        let tax_classes = builtin_tax_classes();
+        let profile = AccountProfile::kr_individual_buf200();
+        let strategy_id = "vol_target_global_kr".to_owned();
+        let mut override_definition = builtin_strategy_definitions()
+            .into_iter()
+            .find(|definition| definition.strategy_id == strategy_id)
+            .expect("vol target definition");
+        override_definition.status = crate::registry::StrategyStatus::VtsEligible;
+        let mut overrides = BTreeMap::new();
+        overrides.insert(strategy_id.clone(), override_definition.clone());
+
+        let report = compare_builtin_strategies(
+            std::slice::from_ref(&strategy_id),
+            &panel,
+            &profile,
+            &tax_classes,
+            None,
+            None,
+            false,
+            Some(&overrides),
+        )
+        .expect("override comparison succeeds");
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].status, "VTS_ELIGIBLE");
+
+        override_definition.allowed_universe.pop();
+        overrides.insert(strategy_id.clone(), override_definition);
+        let error = compare_builtin_strategies(
+            &[strategy_id.clone()],
+            &panel,
+            &profile,
+            &tax_classes,
+            None,
+            None,
+            false,
+            Some(&overrides),
+        )
+        .expect_err("universe drift must fail closed");
+        assert!(matches!(
+            error,
+            RegistryError::UniverseMismatch { strategy_id: ref id } if id == &strategy_id
+        ));
+    }
+
+    #[test]
+    fn skip_reason_serializes_as_screaming_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&SkipReason::UnknownStrategy).unwrap(),
+            "\"UNKNOWN_STRATEGY\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SkipReason::NotRustBuiltin).unwrap(),
+            "\"NOT_RUST_BUILTIN\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SkipReason::MissingCuratedBars).unwrap(),
+            "\"MISSING_CURATED_BARS\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SkipReason::InvalidDefinition).unwrap(),
+            "\"INVALID_DEFINITION\""
+        );
     }
 }

@@ -191,13 +191,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )
             .await?;
             println!(
-                "catch-up scope={} as_of={} etf11_publications={} stock_v2_snapshot_published={} isolated={} kis_get_count={}",
+                "catch-up scope={} as_of={} etf11_publications={} skipped_unbackfilled={} stock_v2_snapshot_published={} isolated={} kis_get_count={}",
                 summary.scope,
                 summary
                     .as_of
                     .map(|date| date.to_string())
                     .unwrap_or_else(|| "-".to_owned()),
                 summary.etf11_publications,
+                summary.skipped_unbackfilled_strategies.join(","),
                 summary.stock_v2_snapshot_published,
                 summary.isolated_symbols.join(","),
                 summary.kis_get_count
@@ -245,14 +246,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let client = KisReadClient::new(transport, app_key, app_secret);
             let repo = connect_repo().await?;
             let root = WritableDataRoot::open(data_root())?;
-            let summary = run_backfill_etf(
+            let summary = match run_backfill_etf(
                 &root,
                 &repo,
                 &client,
                 BackfillRequest::new(symbol, from, to),
                 Utc::now(),
             )
-            .await?;
+            .await
+            {
+                Ok(summary) => summary,
+                Err(error) => {
+                    let (status, halt_code, error_code) = catchup::error_run_fields(&error);
+                    let code = error_code
+                        .or(halt_code)
+                        .unwrap_or_else(|| "UNKNOWN".to_owned());
+                    eprintln!("backfill-etf status={status} code={code}");
+                    return Err(CliError::Catchup(error));
+                }
+            };
             println!(
                 "backfill-etf symbol={} from={} to={} years_fetched={} years_skipped={} rows_written={} kis_get_count={}",
                 summary.symbol,
