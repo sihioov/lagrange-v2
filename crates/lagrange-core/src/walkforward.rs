@@ -1272,7 +1272,7 @@ mod tests {
         override_definition.allowed_universe.pop();
         overrides.insert(strategy_id.clone(), override_definition);
         let error = compare_builtin_strategies(
-            &[strategy_id.clone()],
+            std::slice::from_ref(&strategy_id),
             &panel,
             &profile,
             &tax_classes,
