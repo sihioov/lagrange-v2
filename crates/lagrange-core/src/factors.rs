@@ -129,6 +129,61 @@ pub fn momentum_12_1(bars: &[DailyBar], as_of: TradingDate) -> Option<f64> {
     result.is_finite().then_some(result)
 }
 
+/// 13612W absolute momentum using calendar-month adjusted returns:
+/// `12 * r1 + 4 * r3 + 2 * r6 + 1 * r12`.
+///
+/// Returns `None` when the bar dates are not strictly increasing or any of the
+/// four monthly return terms is missing or non-finite.
+pub fn momentum_13612w(bars: &[DailyBar], as_of: TradingDate) -> Option<f64> {
+    if !strictly_increasing_dates(bars) {
+        return None;
+    }
+    let r1 = return_months(bars, as_of, 1)?;
+    let r3 = return_months(bars, as_of, 3)?;
+    let r6 = return_months(bars, as_of, 6)?;
+    let r12 = return_months(bars, as_of, 12)?;
+    if !r1.is_finite() || !r3.is_finite() || !r6.is_finite() || !r12.is_finite() {
+        return None;
+    }
+    let result = 12.0 * r1 + 4.0 * r3 + 2.0 * r6 + r12;
+    result.is_finite().then_some(result)
+}
+
+/// Keller BAA 13-point monthly moving-average ratio.
+///
+/// `p_0` is `adj_close` on `as_of`; `p_k` (`k = 1..=12`) is the latest
+/// `adj_close` on or before `as_of.month_end_back(k)`. Returns
+/// `p_0 / average(p_0..=p_12) - 1.0`.
+///
+/// Returns `None` when the bar dates are not strictly increasing, a reference
+/// bar is missing, or any price is missing, non-finite, or non-positive.
+pub fn sma_12_momentum(bars: &[DailyBar], as_of: TradingDate) -> Option<f64> {
+    if !strictly_increasing_dates(bars) {
+        return None;
+    }
+    let current = bar_on(bars, as_of)?;
+    let p0 = current.adj_close.to_f64();
+    if !p0.is_finite() || p0 <= 0.0 {
+        return None;
+    }
+    let mut sum = p0;
+    for months in 1..=12 {
+        let target = as_of.month_end_back(months).ok()?;
+        let reference = bar_at_or_before(bars, target)?;
+        let price = reference.adj_close.to_f64();
+        if !price.is_finite() || price <= 0.0 {
+            return None;
+        }
+        sum += price;
+    }
+    let average = sum / 13.0;
+    if !average.is_finite() || average <= 0.0 {
+        return None;
+    }
+    let result = p0 / average - 1.0;
+    result.is_finite().then_some(result)
+}
+
 /// Minimum `(close / running_peak - 1.0)` over the trailing `window` closes.
 /// The result is always `<= 0.0` when defined.
 pub fn max_drawdown(closes: &[f64], window: usize) -> Option<f64> {
@@ -361,6 +416,56 @@ mod tests {
             bar("2023-01-03", 100.0, 100.0, 0, None),
         ];
         assert!(volume_ratio(&zero_bars, 1, 2).is_none());
+    }
+
+    #[test]
+    fn momentum_13612w_combines_monthly_returns_with_exact_weights() {
+        let bars = vec![
+            bar("2022-03-15", 1.0, 100.0, 10, None),
+            bar("2022-09-15", 1.0, 110.0, 10, None),
+            bar("2022-12-15", 1.0, 121.0, 10, None),
+            bar("2023-02-20", 1.0, 105.0, 10, None),
+            bar("2023-03-15", 1.0, 200.0, 10, None),
+        ];
+        let as_of = TradingDate::parse("2023-03-15").unwrap();
+        let r1 = 200.0 / 105.0 - 1.0;
+        let r3 = 200.0 / 121.0 - 1.0;
+        let r6 = 200.0 / 110.0 - 1.0;
+        let r12 = 200.0 / 100.0 - 1.0;
+        let expected = 12.0 * r1 + 4.0 * r3 + 2.0 * r6 + r12;
+        assert_close(momentum_13612w(&bars, as_of).unwrap(), expected);
+
+        let unsorted = vec![bars[3].clone(), bars[0].clone()];
+        assert!(momentum_13612w(&unsorted, as_of).is_none());
+        let missing_long = vec![bars[3].clone(), bars[4].clone()];
+        assert!(momentum_13612w(&missing_long, as_of).is_none());
+        assert!(momentum_13612w(&bars, TradingDate::parse("2023-03-16").unwrap()).is_none());
+    }
+
+    #[test]
+    fn sma_12_momentum_uses_thirteen_monthly_points_and_guards_bad_inputs() {
+        let mut bars = Vec::new();
+        let mut year = 2022;
+        let mut month = 3;
+        for index in 0..13 {
+            let date = format!("{year:04}-{month:02}-15");
+            bars.push(bar(&date, 1.0, 100.0 + index as f64, 10, None));
+            month += 1;
+            if month > 12 {
+                month = 1;
+                year += 1;
+            }
+        }
+        let as_of = TradingDate::parse("2023-03-15").unwrap();
+        let average = (100.0 + 112.0) / 2.0;
+        let expected = 112.0 / average - 1.0;
+        assert_close(sma_12_momentum(&bars, as_of).unwrap(), expected);
+
+        let unsorted = vec![bars[1].clone(), bars[0].clone(), bars[2].clone()];
+        assert!(sma_12_momentum(&unsorted, as_of).is_none());
+        let truncated = &bars[1..];
+        assert!(sma_12_momentum(truncated, as_of).is_none());
+        assert!(sma_12_momentum(&bars, TradingDate::parse("2023-03-16").unwrap()).is_none());
     }
 
     #[test]

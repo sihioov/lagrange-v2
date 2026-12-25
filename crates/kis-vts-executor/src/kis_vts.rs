@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use lagrange_core::domain::{AccountFingerprint, KR_ETF_CORE_SYMBOLS, OrderSide, Secret};
+use lagrange_core::domain::{AccountFingerprint, OrderSide, Secret};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -750,7 +750,7 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
         symbol: &str,
         limit_price_krw: i64,
     ) -> Result<u64, VtsClientError> {
-        validate_etf11_symbol(symbol)?;
+        validate_krx_symbol(symbol)?;
         validate_krx_limit_price(limit_price_krw)?;
         let query = vec![
             ("CANO".to_owned(), self.credentials.cano.expose().clone()),
@@ -868,7 +868,7 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
         limit_price_krw: i64,
         trade_date: NaiveDate,
     ) -> Result<BrokerOrderAck, VtsClientError> {
-        validate_etf11_symbol(symbol)?;
+        validate_krx_symbol(symbol)?;
         if quantity == 0 {
             return Err(VtsClientError::InvalidQuantity);
         }
@@ -950,8 +950,8 @@ impl<T: VtsHttpTransport> KisVtsClient<T> {
     }
 }
 
-fn validate_etf11_symbol(symbol: &str) -> Result<(), VtsClientError> {
-    if KR_ETF_CORE_SYMBOLS.contains(&symbol) {
+fn validate_krx_symbol(symbol: &str) -> Result<(), VtsClientError> {
+    if symbol.len() == 6 && symbol.bytes().all(|byte| byte.is_ascii_digit()) {
         Ok(())
     } else {
         Err(VtsClientError::InvalidSymbol)
@@ -2033,7 +2033,7 @@ mod tests {
         let validation_client = client_with(validation);
         assert!(matches!(
             validation_client
-                .submit_order(OrderSide::Buy, "005930", 1, 10_000, date)
+                .submit_order(OrderSide::Buy, "00593", 1, 10_000, date)
                 .await,
             Err(VtsClientError::InvalidSymbol)
         ));

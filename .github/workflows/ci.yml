@@ -81,7 +81,7 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - name: Verify 0001_init.sql and 3-role least-privilege boundaries
+      - name: Verify 0001_init.sql, 0002_strategy_platform.sql, 0003_global_daa_pack.sql, and 3-role least-privilege boundaries
         run: |
           set -euo pipefail
           PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -v ON_ERROR_STOP=1 -U postgres -d lagrange_v2 <<'SQL'
@@ -91,22 +91,42 @@ jobs:
           GRANT ALL ON SCHEMA public TO migrator;
           SQL
 
-          PGHOST=127.0.0.1 PGPASSWORD=migrator_pw psql -v ON_ERROR_STOP=1 -U migrator -d lagrange_v2 \
+          PGHOST=127.0.0.1 PGPASSWORD=migrator_pw psql --single-transaction -v ON_ERROR_STOP=1 -U migrator -d lagrange_v2 \
             -f crates/lagrange-store/migrations/0001_init.sql
+          PGHOST=127.0.0.1 PGPASSWORD=migrator_pw psql --single-transaction -v ON_ERROR_STOP=1 -U migrator -d lagrange_v2 \
+            -f crates/lagrange-store/migrations/0002_strategy_platform.sql
+          PGHOST=127.0.0.1 PGPASSWORD=migrator_pw psql --single-transaction -v ON_ERROR_STOP=1 -U migrator -d lagrange_v2 \
+            -f crates/lagrange-store/migrations/0003_global_daa_pack.sql
 
           TABLE_COUNT=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'" -U postgres -d lagrange_v2)
-          [ "$TABLE_COUNT" -eq 14 ]
+          [ "$TABLE_COUNT" -eq 17 ]
+          INSTRUMENT_COUNT=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT count(*) FROM instrument_catalog" -U postgres -d lagrange_v2)
+          [ "$INSTRUMENT_COUNT" -eq 15 ]
+          STRATEGY_COUNT=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT count(*) FROM strategy_registry" -U postgres -d lagrange_v2)
+          [ "$STRATEGY_COUNT" -eq 11 ]
+          DISPLAY_NAME=$(PGHOST=127.0.0.1 PGPASSWORD=ci_super_password psql -tAc "SELECT display_name FROM instrument_catalog WHERE instrument_id = '114260.KRX'" -U postgres -d lagrange_v2)
+          [ "$DISPLAY_NAME" = "KODEX 국고채3년" ]
 
           PGHOST=127.0.0.1 PGPASSWORD=app_pw psql -v ON_ERROR_STOP=1 -U app -d lagrange_v2 <<'SQL'
           INSERT INTO audit_events (category, action, outcome) VALUES ('AUTH', 'LOGIN_OK', 'OK');
+          SELECT count(*) FROM instrument_catalog;
+          SELECT count(*) FROM strategy_registry;
+          SELECT count(*) FROM strategy_publications;
           INSERT INTO vts_order_intents (
             publication_id, strategy_id, as_of, execution_date,
-            target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps
+            target_snapshot_sha256, targets_json, price_mode, limit_buffer_bps,
+            signal_source, approval_mode, allowed_universe_sha256
           ) VALUES (
             gen_random_uuid(), 'inverse_volatility', '2026-12-22', '2026-12-23',
-            'sha256:' || repeat('a', 64), '[]'::jsonb, 'prior_close', 0
+            'sha256:' || repeat('a', 64), '[]'::jsonb, 'prior_close', 0,
+            'RULE_ENGINE', 'MANUAL_OTP', 'sha256:' || repeat('c', 64)
           );
           UPDATE vts_order_intents SET cancel_requested = true;
+          UPDATE vts_control
+             SET active_strategy_id = 'relative_momentum',
+                 allowed_symbols_json = '["069500.KRX","102110.KRX","114260.KRX","132030.KRX","133690.KRX","143850.KRX","148070.KRX","153130.KRX","192090.KRX","195930.KRX","229200.KRX"]'::jsonb,
+                 execution_mode = 'MANUAL_OTP'
+           WHERE id = 1;
           SELECT leg_id, intent_id, sequence_no, side, symbol, planned_qty, limit_price_krw,
                  filled_qty, avg_fill_price_krw, cancelled_qty, remaining_qty, rejected_qty,
                  state, reconciliation_state, error_code, updated_at
@@ -119,8 +139,12 @@ jobs:
           ! PGHOST=127.0.0.1 PGPASSWORD=app_pw psql -v ON_ERROR_STOP=1 -U app -d lagrange_v2 -c "UPDATE vts_order_intents SET status='COMPLETED';" 2>/dev/null
 
           PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 <<'SQL'
-          SELECT kill_switch FROM vts_control;
-          UPDATE vts_control SET account_fingerprint = 'sha256:' || repeat('b', 64), updated_at = now() WHERE id = 1;
+          SELECT kill_switch, allowed_symbols_json FROM vts_control;
+          UPDATE vts_control
+             SET account_fingerprint = 'sha256:' || repeat('b', 64),
+                 last_auto_propose_notified_at = now(),
+                 updated_at = now()
+           WHERE id = 1;
           UPDATE vts_order_intents SET status = 'CLAIMED', claimed_at = now();
           INSERT INTO vts_order_legs (intent_id, sequence_no, side, symbol, planned_qty, limit_price_krw)
             SELECT intent_id, 0, 'SELL', '069500', 10, 35000 FROM vts_order_intents LIMIT 1;
@@ -128,6 +152,12 @@ jobs:
           SQL
 
           ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "SELECT * FROM owner_sessions;" 2>/dev/null
-          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "SELECT * FROM etf11_publications;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "SELECT * FROM strategy_registry;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "SELECT * FROM strategy_publications;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "SELECT * FROM instrument_catalog;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "SELECT * FROM schema_migrations;" 2>/dev/null
           ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "UPDATE vts_control SET kill_switch = false;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "UPDATE vts_control SET active_strategy_id = 'equal_weight';" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "UPDATE vts_control SET allowed_symbols_json = '[]'::jsonb;" 2>/dev/null
+          ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "UPDATE vts_control SET execution_mode = 'SCHEDULED_AUTO';" 2>/dev/null
           ! PGHOST=127.0.0.1 PGPASSWORD=vts_pw psql -v ON_ERROR_STOP=1 -U vts_executor -d lagrange_v2 -c "UPDATE vts_order_legs SET planned_qty = 999;" 2>/dev/null

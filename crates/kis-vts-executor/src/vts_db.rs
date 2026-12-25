@@ -17,6 +17,13 @@ use uuid::Uuid;
 
 use crate::kis_vts::BrokerOrderIdentity;
 
+const LOCK_CONTROL_SQL: &str = r#"
+SELECT id
+FROM vts_control
+WHERE id = 1
+FOR UPDATE
+"#;
+
 const SELECT_CONTROL_SQL: &str = r#"
 SELECT
     id,
@@ -31,6 +38,13 @@ SELECT
     max_daily_turnover_bps,
     max_daily_orders,
     max_reference_gap_bps,
+    active_strategy_id,
+    allowed_symbols_json,
+    execution_mode,
+    last_auto_propose_date,
+    last_auto_propose_outcome,
+    last_auto_propose_at,
+    last_auto_propose_notified_at,
     updated_at
 FROM vts_control
 WHERE id = 1
@@ -41,6 +55,13 @@ UPDATE vts_control
 SET account_fingerprint = $1,
     updated_at = now()
 WHERE id = 1 AND account_fingerprint IS NULL
+"#;
+
+const MARK_AUTO_PROPOSE_NOTIFIED_SQL: &str = r#"
+UPDATE vts_control
+SET last_auto_propose_notified_at = $1,
+    updated_at = now()
+WHERE id = 1
 "#;
 
 const INSERT_SNAPSHOT_SQL: &str = r#"
@@ -61,6 +82,9 @@ SELECT
     intent_id,
     publication_id,
     strategy_id,
+    signal_source,
+    approval_mode,
+    allowed_universe_sha256,
     as_of,
     execution_date,
     target_snapshot_sha256,
@@ -84,6 +108,9 @@ SELECT
     intent_id,
     publication_id,
     strategy_id,
+    signal_source,
+    approval_mode,
+    allowed_universe_sha256,
     as_of,
     execution_date,
     target_snapshot_sha256,
@@ -124,6 +151,9 @@ RETURNING
     intent_id,
     publication_id,
     strategy_id,
+    signal_source,
+    approval_mode,
+    allowed_universe_sha256,
     as_of,
     execution_date,
     target_snapshot_sha256,
@@ -260,9 +290,11 @@ WHERE broker_order_date = $1
   AND broker_order_time IS NOT NULL
 "#;
 
-const ALL_SQL: [&str; 13] = [
+const ALL_SQL: [&str; 15] = [
+    LOCK_CONTROL_SQL,
     SELECT_CONTROL_SQL,
     BIND_ACCOUNT_FINGERPRINT_SQL,
+    MARK_AUTO_PROPOSE_NOTIFIED_SQL,
     INSERT_SNAPSHOT_SQL,
     SELECT_ACTIVE_INTENT_SQL,
     SELECT_INTENT_SQL,
@@ -300,6 +332,13 @@ pub struct VtsControlRow {
     pub max_daily_turnover_bps: Option<i32>,
     pub max_daily_orders: Option<i32>,
     pub max_reference_gap_bps: Option<i32>,
+    pub active_strategy_id: String,
+    pub allowed_symbols_json: JsonValue,
+    pub execution_mode: String,
+    pub last_auto_propose_date: Option<NaiveDate>,
+    pub last_auto_propose_outcome: Option<String>,
+    pub last_auto_propose_at: Option<DateTime<Utc>>,
+    pub last_auto_propose_notified_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -308,6 +347,9 @@ pub struct VtsOrderIntentRow {
     pub intent_id: Uuid,
     pub publication_id: Uuid,
     pub strategy_id: String,
+    pub signal_source: String,
+    pub approval_mode: String,
+    pub allowed_universe_sha256: Option<String>,
     pub as_of: NaiveDate,
     pub execution_date: NaiveDate,
     pub target_snapshot_sha256: String,
@@ -423,6 +465,11 @@ pub trait VtsStore: Send + Sync {
         fingerprint: &str,
     ) -> Result<bool, VtsDbError>;
 
+    async fn mark_auto_propose_notified(
+        &self,
+        notified_at: DateTime<Utc>,
+    ) -> Result<(), VtsDbError>;
+
     async fn insert_account_snapshot(
         &self,
         snapshot: &NewVtsAccountSnapshot,
@@ -507,6 +554,17 @@ impl VtsStore for VtsPgRepo {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn mark_auto_propose_notified(
+        &self,
+        notified_at: DateTime<Utc>,
+    ) -> Result<(), VtsDbError> {
+        sqlx::query(MARK_AUTO_PROPOSE_NOTIFIED_SQL)
+            .bind(notified_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn insert_account_snapshot(
         &self,
         snapshot: &NewVtsAccountSnapshot,
@@ -544,10 +602,16 @@ impl VtsStore for VtsPgRepo {
         &self,
         execution_date: NaiveDate,
     ) -> Result<Option<VtsOrderIntentRow>, VtsDbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(LOCK_CONTROL_SQL)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(VtsDbError::ControlMissing)?;
         let row = sqlx::query(CLAIM_NEXT_APPROVED_SQL)
             .bind(execution_date)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
+        tx.commit().await?;
         row.as_ref().map(map_intent).transpose()
     }
 
@@ -690,6 +754,13 @@ fn map_control(row: &PgRow) -> Result<VtsControlRow, VtsDbError> {
         max_daily_turnover_bps: row.try_get("max_daily_turnover_bps")?,
         max_daily_orders: row.try_get("max_daily_orders")?,
         max_reference_gap_bps: row.try_get("max_reference_gap_bps")?,
+        active_strategy_id: row.try_get("active_strategy_id")?,
+        allowed_symbols_json: row.try_get("allowed_symbols_json")?,
+        execution_mode: row.try_get("execution_mode")?,
+        last_auto_propose_date: row.try_get("last_auto_propose_date")?,
+        last_auto_propose_outcome: row.try_get("last_auto_propose_outcome")?,
+        last_auto_propose_at: row.try_get("last_auto_propose_at")?,
+        last_auto_propose_notified_at: row.try_get("last_auto_propose_notified_at")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -699,6 +770,9 @@ fn map_intent(row: &PgRow) -> Result<VtsOrderIntentRow, VtsDbError> {
         intent_id: row.try_get("intent_id")?,
         publication_id: row.try_get("publication_id")?,
         strategy_id: row.try_get("strategy_id")?,
+        signal_source: row.try_get("signal_source")?,
+        approval_mode: row.try_get("approval_mode")?,
+        allowed_universe_sha256: row.try_get("allowed_universe_sha256")?,
         as_of: row.try_get("as_of")?,
         execution_date: row.try_get("execution_date")?,
         target_snapshot_sha256: row.try_get("target_snapshot_sha256")?,
@@ -743,20 +817,28 @@ fn map_leg(row: &PgRow) -> Result<VtsOrderLegRow, VtsDbError> {
 mod tests {
     use super::*;
 
-    const FORBIDDEN_TABLES: [&str; 10] = [
+    const FORBIDDEN_TABLES: [&str; 14] = [
         "owner_auth_state",
         "owner_sessions",
         "audit_events",
         "trading_calendar",
         "collector_runs",
         "backup_runs",
+        "schema_migrations",
+        "instrument_catalog",
+        "strategy_registry",
+        "strategy_publications",
         "etf11_publications",
         "stock_universe",
         "stock_signal_snapshots",
         "live_journal_entries",
     ];
 
-    const CONTROL_UPDATE_COLUMNS: [&str; 2] = ["account_fingerprint", "updated_at"];
+    const CONTROL_UPDATE_COLUMNS: [&str; 3] = [
+        "account_fingerprint",
+        "last_auto_propose_notified_at",
+        "updated_at",
+    ];
     const INTENT_UPDATE_COLUMNS: [&str; 4] = ["status", "claimed_at", "completed_at", "error_code"];
     const LEG_UPDATE_COLUMNS: [&str; 13] = [
         "filled_qty",
@@ -886,6 +968,10 @@ mod tests {
         for (sql, expected_columns) in [
             (
                 BIND_ACCOUNT_FINGERPRINT_SQL,
+                CONTROL_UPDATE_COLUMNS.as_slice(),
+            ),
+            (
+                MARK_AUTO_PROPOSE_NOTIFIED_SQL,
                 CONTROL_UPDATE_COLUMNS.as_slice(),
             ),
             (UPDATE_INTENT_STATUS_SQL, INTENT_UPDATE_COLUMNS.as_slice()),

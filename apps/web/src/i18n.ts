@@ -1,8 +1,12 @@
-import type {
-  ProfileId,
-  StockCondition,
-  StockState,
-  StrategyId,
+import {
+  STRATEGY_FAMILY_ORDER,
+  type ProfileId,
+  type SkipReason,
+  type StockCondition,
+  type StockState,
+  type StrategyFamily,
+  type StrategyId,
+  type StrategyStatus,
 } from "./api/schemas";
 
 export type Locale = "ko" | "en";
@@ -85,6 +89,19 @@ const ko = {
   "errors.UNAUTHORIZED": "세션이 만료되었거나 인증되지 않았습니다.",
   "errors.CSRF_INVALID": "CSRF 토큰이 유효하지 않습니다. 새로고침 후 다시 시도하세요.",
   "errors.STEP_UP_REQUIRED": "새 6자리 TOTP 코드가 필요합니다.",
+  "errors.INVALID_COMPARE_REQUEST": "전략 비교 요청이 올바르지 않습니다. 프로필, 자본, 날짜, 전략 수(최대 12개)를 확인하세요.",
+  "errors.BENCHMARK_DATA_NOT_FOUND": "무위험 벤치마크(153130.KRX) Curated 데이터가 없어 비교할 수 없습니다.",
+  "errors.STRATEGY_DATA_NOT_FOUND": "비교 가능한 Curated 데이터가 준비된 전략이 없습니다.",
+  "errors.STRATEGY_NOT_SIMULATABLE": "이 전략은 Rust 내장 엔진이 아니어서 시뮬레이션할 수 없습니다.",
+  "errors.COMPARISON_FAILED": "전략 비교를 계산하지 못했습니다. 입력 조건을 확인하세요.",
+  "errors.SIMULATION_FAILED": "시뮬레이션을 계산하지 못했습니다. 입력 조건을 확인하세요.",
+  "errors.ETF11_DATA_NOT_FOUND": "ETF11 Curated 데이터를 찾을 수 없습니다.",
+  "errors.EMPTY_RANGE": "선택한 기간에 공통 거래 세션이 없습니다.",
+  "errors.INVALID_DATE": "날짜는 YYYY-MM-DD 형식이어야 합니다.",
+  "errors.INVALID_PROFILE": "지원하지 않는 계좌 프로필입니다.",
+  "errors.INVALID_STRATEGY": "등록되지 않았거나 사용할 수 없는 전략입니다.",
+  "errors.UNIVERSE_MISMATCH": "요청한 종목이 전략의 허용 유니버스와 일치하지 않습니다.",
+  "errors.INVALID_DEFINITION": "전략 정의가 올바르지 않습니다.",
   "errors.FORBIDDEN_CREDENTIAL_KEY": "요청에 자격증명·계좌번호 키가 포함되어 거부되었습니다.",
   "errors.UNIVERSE_LIMIT_REACHED": "활성 종목 상한(100종목)에 도달했습니다.",
   "errors.STOCK_ALREADY_EXISTS": "이미 등록된 종목입니다.",
@@ -93,6 +110,12 @@ const ko = {
   "errors.VTS_BLOCKED": "VTS 안전 가드가 주문 의도를 차단했습니다.",
   "errors.INTENT_ALREADY_EXISTS": "이미 활성 VTS 주문 의도가 있습니다.",
   "errors.RECOMMENDATION_NOT_FOUND": "해당 조건의 ETF11 추천 발행이 없습니다.",
+  "errors.ACTIVE_INTENT_EXISTS": "진행 중인 VTS 주문 의도가 있어 전략 또는 허용 종목을 변경할 수 없습니다.",
+  "errors.STRATEGY_NOT_BINDABLE": "이 전략은 VTS에 바인딩할 수 없는 상태입니다.",
+  "errors.STRATEGY_NOT_FOUND": "등록소에서 해당 전략을 찾을 수 없습니다.",
+  "errors.STRATEGY_MISMATCH": "발행 전략이 현재 VTS 계좌에 바인딩된 활성 전략과 다릅니다.",
+  "errors.EXECUTION_MODE_MISMATCH": "현재 VTS 실행 모드와 의도의 승인 모드가 일치하지 않습니다.",
+  "errors.SINGLE_ORDER_CAP_INCONSISTENT": "계좌 NAV 상한과 단일 주문 상한이 전략의 최대 종목 비중과 맞지 않습니다.",
 
   "freshness.title": "시스템 최신성",
   "freshness.etf11": "ETF11 기준일",
@@ -113,24 +136,45 @@ const ko = {
   "strategy.relative_momentum": "상대 모멘텀",
   "strategy.dual_momentum": "듀얼 모멘텀",
   "strategy.equal_weight": "동일가중 (비교선)",
+  "strategy.vaa_g4_top2_kr": "VAA G4 상위 2종목",
+  "strategy.baa_g4_top3_kr": "BAA G4 상위 3종목",
+  "strategy.baa_g4_top2_kr": "BAA G4 상위 2종목",
+  "strategy.vol_target_global_kr": "글로벌 변동성 타겟",
+  "strategy.vaa_g4_single_kr": "VAA G4 단일 종목 (연구)",
   "strategy.desc.buy_and_hold": "최초 매수 후 069500.KRX 100% 유지",
   "strategy.desc.inverse_volatility": "11종목 1/vol_60 가중, 종목당 30% 상한, 잔여 현금",
   "strategy.desc.trend_following": "SMA50 > SMA200이면 069500.KRX 보유, 아니면 전액 현금",
   "strategy.desc.relative_momentum": "momentum_12_1 상위 3종목 균등 비중, 잔여 100ppm 현금",
   "strategy.desc.dual_momentum": "12개월 수익률 최고 종목 100%, 절대 모멘텀 미달 시 현금",
   "strategy.desc.equal_weight": "11종목 각 90,900ppm 비교 기준선",
+  "strategy.desc.vaa_g4_top2_kr": "공격 G4 4종목 13612W 모멘텀 양수면 상위 2종목 각 49.5%, 아니면 방어 C3 상위 2종목",
+  "strategy.desc.baa_g4_top3_kr": "카나리아 4종목 13612W 양수면 SMA12 상위 3종목, 아니면 방어 6종목 상위 3종목(단기채 이하 슬롯 현금)",
+  "strategy.desc.baa_g4_top2_kr": "카나리아 4종목 13612W 양수면 SMA12 상위 2종목, 아니면 방어 6종목 상위 2종목(단기채 이하 슬롯 현금)",
+  "strategy.desc.vol_target_global_kr": "미국주식·미국채10년·금 3자산을 60일 역변동성 가중, 목표 변동성 10% 축소, 종목당 45% 상한",
+  "strategy.desc.vaa_g4_single_kr": "VAA G4 공격/방어 모드에서 최상위 1종목 100% 집중 (연구 비교용)",
+
+  "family.ETF11_BASELINE": "ETF11 기준선",
+  "family.GLOBAL_DAA_ETF": "글로벌 DAA ETF",
+  "family.FUNDAMENTAL_FACTOR": "펀더멘털 팩터",
+  "family.AI_SIGNAL": "AI 신호",
+  "strategyStatus.RESEARCH": "연구",
+  "strategyStatus.SHADOW": "섀도",
+  "strategyStatus.VTS_ELIGIBLE": "VTS 승격",
+  "strategyStatus.LIVE_ELIGIBLE": "실계좌 승격",
+  "strategyStatus.DEPRECATED": "폐기",
 
   "profile.isa_15bp_buf200": "ISA 15bp · 버퍼 200bp · 비과세",
   "profile.kr_individual_buf200": "일반과세 15bp · 버퍼 200bp · 15.4% 과세",
   "profile.illustrative_10bp": "R4 기준선 10bp · 다음날 시가 · 무세금",
   "profile.zero_cost": "R4 무비용 기준선 0bp · 다음날 시가 · 무세금",
 
-  "home.title": "ETF11 전략 (추천 · 시뮬레이션)",
-  "home.subtitle": "동일한 6개 전략의 오늘 목표 비중과 과거 성과를 한 화면에서 전환합니다.",
+  "home.title": "전략 리서치 데스크 (추천 · 시뮬레이션 · 비교)",
+  "home.subtitle": "등록된 모든 전략의 오늘 목표 비중, 과거 성과, 전진 검증 비교를 한 화면에서 전환합니다.",
   "home.strategyLabel": "전략 선택",
   "home.priceOnlyBadge": "PRICE_RETURN_ONLY",
   "home.tab.recommendations": "오늘 추천",
   "home.tab.simulations": "성과 시뮬레이션",
+  "home.tab.compare": "전략 비교",
   "home.asOf": "기준일",
   "home.latest": "최신",
   "home.availableDates": "기준일 이력",
@@ -189,6 +233,57 @@ const ko = {
   "home.invalidCapital": "초기 자본은 양의 정수(KRW)여야 합니다.",
   "home.invalidInflow": "월 적립금은 0 이상의 정수(KRW)여야 합니다.",
   "home.invalidDateRange": "시작일은 종료일보다 늦을 수 없습니다.",
+
+  "compare.title": "전략 비교 (전진 검증 포함)",
+  "compare.subtitle": "동일 프로필·기간·기준 자본으로 등록 전략을 나란히 비교합니다. 153130.KRX 단기채 대비 초과 Sharpe와 100만 원 시드 단주 오차를 함께 계산합니다.",
+  "compare.selectTitle": "비교 전략 선택",
+  "compare.selectHint": "전략군별로 체크박스를 선택합니다. 최대 12개까지 한 번에 비교합니다.",
+  "compare.selectedCount": "{count} / {max} 선택됨",
+  "compare.maxReached": "최대 12개 전략에 도달했습니다.",
+  "compare.selectRequired": "비교할 전략을 1개 이상 선택하세요.",
+  "compare.includeWalkForward": "전진 검증 포함 (3년 워밍업 · 1년 테스트 폴드)",
+  "compare.run": "전략 비교 실행",
+  "compare.running": "비교 계산 중…",
+  "compare.loading": "전략 비교를 계산하는 중…",
+  "compare.empty": "전략을 선택하고 비교를 실행하세요.",
+  "compare.commonRange": "공통 비교 구간",
+  "compare.benchmark": "무위험 초과수익 벤치마크",
+  "compare.skipped": "건너뛴 전략",
+  "compare.invalidCapital": "초기 자본은 양의 정수(KRW)여야 합니다.",
+  "compare.invalidDateRange": "시작일은 종료일보다 늦을 수 없습니다.",
+  "compare.colStrategy": "전략",
+  "compare.colCagr": "세후 CAGR",
+  "compare.colExcessSharpe": "초과 Sharpe",
+  "compare.colMdd": "MDD",
+  "compare.colCalmar": "Calmar",
+  "compare.colTurnover": "연 회전율",
+  "compare.colCostsTax": "비용 + 세금",
+  "compare.colLotDrag": "1M 단주 오차",
+  "compare.colCapFit": "상한 적합",
+  "compare.colWalkForward": "전진 검증 (+초과 Sharpe)",
+  "compare.lotDragWarning": "6% 초과 경고",
+  "compare.cap500kOk": "500k 적합",
+  "compare.cap500kNo": "500k 불가",
+  "compare.cap750kOk": "750k 적합",
+  "compare.cap750kNo": "750k 불가",
+  "compare.wfNone": "미포함",
+  "compare.wfFolds": "{positive}/{total} 폴드 (+)",
+  "compare.wfExpandHint": "행을 클릭하면 연도별 전진 검증 폴드를 펼칩니다.",
+  "compare.foldTitle": "{strategy} 전진 검증 폴드",
+  "compare.foldEmpty": "표시할 전진 검증 폴드가 없습니다.",
+  "compare.colFold": "폴드",
+  "compare.colTestStart": "테스트 시작",
+  "compare.colTestEnd": "테스트 종료",
+  "compare.colFoldCagr": "폴드 CAGR",
+  "compare.colFoldExcessSharpe": "폴드 초과 Sharpe",
+  "compare.colFoldMdd": "폴드 MDD",
+  "compare.colFoldTurnover": "폴드 회전율",
+  "compare.colFoldTax": "폴드 세금",
+  "compare.colFoldLotDrag": "폴드 단주 오차",
+  "compare.skipReason.UNKNOWN_STRATEGY": "미등록 전략",
+  "compare.skipReason.NOT_RUST_BUILTIN": "Rust 내장 엔진 아님",
+  "compare.skipReason.MISSING_CURATED_BARS": "Curated 데이터 부족",
+  "compare.skipReason.INVALID_DEFINITION": "전략 정의 오류",
 
   "execution.title": "주문 집행 및 대사",
   "execution.subtitle": "KIS VTS 모의계좌와 무자격증명 수동 live_journal을 분리해 운영합니다.",
@@ -288,6 +383,24 @@ const ko = {
   "vts.invalidDate": "집행일은 YYYY-MM-DD 형식이어야 합니다.",
   "vts.invalidPublication": "publication_id가 필요합니다.",
   "vts.invalidControl": "VTS 안전 제어 값을 확인하세요.",
+  "vts.binding": "활성 전략 바인딩",
+  "vts.bindingHint": "전략 교체·실행 모드 변경은 TOTP Step-up이 필요하며 진행 중인 의도가 없을 때만 허용됩니다.",
+  "vts.activeStrategy": "활성 전략",
+  "vts.executionMode": "실행 모드",
+  "vts.executionMode.MANUAL_OTP": "수동 OTP 승인 (MANUAL_OTP)",
+  "vts.executionMode.SCHEDULED_AUTO": "자동 제안 (SCHEDULED_AUTO)",
+  "vts.allowedSymbols": "실행기 독립 허용 종목",
+  "vts.allowedSymbolsCount": "허용 종목 {count}개",
+  "vts.allowedSymbolsHint": "실행기는 주문 의도와 별개로 이 화이트리스트를 재검증합니다.",
+  "vts.shrinkWhitelist": "현재 전략 종목으로 축소",
+  "vts.autoProposeStatus": "최근 auto-propose",
+  "vts.autoProposeDate": "기준일",
+  "vts.autoProposeOutcome": "결과",
+  "vts.autoProposeAt": "기록 시각",
+  "vts.autoProposeNone": "아직 auto-propose 실행 기록이 없습니다.",
+  "vts.intentApprovalMode": "승인 모드",
+  "vts.intentSignalSource": "신호 출처",
+  "vts.bindingSaved": "전략 바인딩과 안전 제어를 저장했습니다.",
 
   "journal.title": "수동 live_journal (무자격증명 MTS 보조)",
   "journal.planTitle": "주문표 생성",
@@ -597,6 +710,19 @@ const en: Record<MessageKey, string> = {
   "errors.UNAUTHORIZED": "Session expired or not authenticated.",
   "errors.CSRF_INVALID": "Invalid CSRF token. Refresh and try again.",
   "errors.STEP_UP_REQUIRED": "A fresh 6-digit TOTP code is required.",
+  "errors.INVALID_COMPARE_REQUEST": "Invalid comparison request. Check the profile, capital, dates, and the 12-strategy limit.",
+  "errors.BENCHMARK_DATA_NOT_FOUND": "Risk-free benchmark (153130.KRX) curated data is not available for comparison.",
+  "errors.STRATEGY_DATA_NOT_FOUND": "No strategies with curated data are ready to compare.",
+  "errors.STRATEGY_NOT_SIMULATABLE": "This strategy is not a Rust builtin and cannot be simulated.",
+  "errors.COMPARISON_FAILED": "Strategy comparison could not be calculated. Check the inputs.",
+  "errors.SIMULATION_FAILED": "Simulation could not be calculated. Check the inputs.",
+  "errors.ETF11_DATA_NOT_FOUND": "ETF11 curated data was not found.",
+  "errors.EMPTY_RANGE": "No common trading sessions exist in the selected range.",
+  "errors.INVALID_DATE": "Date must use the YYYY-MM-DD format.",
+  "errors.INVALID_PROFILE": "Unsupported account profile.",
+  "errors.INVALID_STRATEGY": "Unknown or unavailable strategy.",
+  "errors.UNIVERSE_MISMATCH": "Requested symbols do not match the strategy's allowed universe.",
+  "errors.INVALID_DEFINITION": "Invalid strategy definition.",
   "errors.FORBIDDEN_CREDENTIAL_KEY": "Request rejected: credential or account keys are not allowed.",
   "errors.UNIVERSE_LIMIT_REACHED": "Active stock limit (100) reached.",
   "errors.STOCK_ALREADY_EXISTS": "This stock is already registered.",
@@ -605,6 +731,12 @@ const en: Record<MessageKey, string> = {
   "errors.VTS_BLOCKED": "A VTS safety guard blocked the order intent.",
   "errors.INTENT_ALREADY_EXISTS": "An active VTS order intent already exists.",
   "errors.RECOMMENDATION_NOT_FOUND": "No ETF11 recommendation is published for this selection.",
+  "errors.ACTIVE_INTENT_EXISTS": "An active VTS order intent prevents changing the strategy or allowed symbols.",
+  "errors.STRATEGY_NOT_BINDABLE": "This strategy cannot be bound for VTS execution.",
+  "errors.STRATEGY_NOT_FOUND": "Strategy not found in the registry.",
+  "errors.STRATEGY_MISMATCH": "Publication strategy does not match the bound VTS active strategy.",
+  "errors.EXECUTION_MODE_MISMATCH": "The intent approval mode does not match the current VTS execution mode.",
+  "errors.SINGLE_ORDER_CAP_INCONSISTENT": "The NAV cap and single order cap are inconsistent with the strategy max weight.",
 
   "freshness.title": "System freshness",
   "freshness.etf11": "ETF11 as of",
@@ -625,24 +757,45 @@ const en: Record<MessageKey, string> = {
   "strategy.relative_momentum": "Relative Momentum",
   "strategy.dual_momentum": "Dual Momentum",
   "strategy.equal_weight": "Equal Weight (baseline)",
+  "strategy.vaa_g4_top2_kr": "VAA G4 Top 2",
+  "strategy.baa_g4_top3_kr": "BAA G4 Top 3",
+  "strategy.baa_g4_top2_kr": "BAA G4 Top 2",
+  "strategy.vol_target_global_kr": "Vol Target Global",
+  "strategy.vaa_g4_single_kr": "VAA G4 Single (Research)",
   "strategy.desc.buy_and_hold": "Buy once and hold 069500.KRX at 100%",
   "strategy.desc.inverse_volatility": "11 symbols weighted by 1/vol_60, 30% cap, residue in cash",
   "strategy.desc.trend_following": "Hold 069500.KRX when SMA50 > SMA200, else all cash",
   "strategy.desc.relative_momentum": "Top 3 momentum_12_1 symbols at equal weight, 100ppm residue cash",
   "strategy.desc.dual_momentum": "Best 12-month return at 100%, defensive cash if absolute momentum fails",
   "strategy.desc.equal_weight": "All 11 symbols at 90,900ppm as the comparison baseline",
+  "strategy.desc.vaa_g4_top2_kr": "Offensive G4: top 2 by 13612W momentum at 49.5% each when all four are positive, else top 2 defensive C3",
+  "strategy.desc.baa_g4_top3_kr": "Positive 13612W canaries select top 3 by SMA12, else top 3 of 6 defensive symbols with sub-T-bill slots in cash",
+  "strategy.desc.baa_g4_top2_kr": "Positive 13612W canaries select top 2 by SMA12, else top 2 of 6 defensive symbols with sub-T-bill slots in cash",
+  "strategy.desc.vol_target_global_kr": "US equity, 10y US Treasury, and gold weighted by 60d inverse volatility, scaled to 10% target vol, 45% per-asset cap",
+  "strategy.desc.vaa_g4_single_kr": "VAA G4 offensive/defensive mode concentrated 100% in the single top symbol (research comparison)",
+
+  "family.ETF11_BASELINE": "ETF11 baseline",
+  "family.GLOBAL_DAA_ETF": "Global DAA ETF",
+  "family.FUNDAMENTAL_FACTOR": "Fundamental factor",
+  "family.AI_SIGNAL": "AI signal",
+  "strategyStatus.RESEARCH": "Research",
+  "strategyStatus.SHADOW": "Shadow",
+  "strategyStatus.VTS_ELIGIBLE": "VTS eligible",
+  "strategyStatus.LIVE_ELIGIBLE": "Live eligible",
+  "strategyStatus.DEPRECATED": "Deprecated",
 
   "profile.isa_15bp_buf200": "ISA 15bp · 200bp buffer · untaxed",
   "profile.kr_individual_buf200": "KR individual 15bp · 200bp buffer · 15.4% tax",
   "profile.illustrative_10bp": "R4 baseline 10bp · next open · untaxed",
   "profile.zero_cost": "R4 zero-cost baseline 0bp · next open · untaxed",
 
-  "home.title": "ETF11 Strategy (Recommendations · Simulations)",
-  "home.subtitle": "Switch between today's target weights and historical performance for the same six strategies.",
+  "home.title": "Strategy research desk (Recommendation · Simulation · Compare)",
+  "home.subtitle": "Switch between today's target weights, historical performance, and walk-forward comparison across all registered strategies.",
   "home.strategyLabel": "Select strategy",
   "home.priceOnlyBadge": "PRICE_RETURN_ONLY",
   "home.tab.recommendations": "Today's recommendation",
   "home.tab.simulations": "Performance simulation",
+  "home.tab.compare": "Strategy compare",
   "home.asOf": "As of",
   "home.latest": "Latest",
   "home.availableDates": "Available dates",
@@ -701,6 +854,57 @@ const en: Record<MessageKey, string> = {
   "home.invalidCapital": "Initial capital must be a positive integer (KRW).",
   "home.invalidInflow": "Monthly inflow must be a non-negative integer (KRW).",
   "home.invalidDateRange": "Start date cannot be later than end date.",
+
+  "compare.title": "Strategy comparison (walk-forward included)",
+  "compare.subtitle": "Compare registered strategies under the same profile, date range, and capital. Excess Sharpe vs 153130.KRX and 1M-seed lot drag are calculated together.",
+  "compare.selectTitle": "Select strategies to compare",
+  "compare.selectHint": "Check strategies by family. Up to 12 can be compared at once.",
+  "compare.selectedCount": "{count} / {max} selected",
+  "compare.maxReached": "Reached the 12-strategy limit.",
+  "compare.selectRequired": "Select at least one strategy to compare.",
+  "compare.includeWalkForward": "Include walk-forward (3y warmup · 1y test folds)",
+  "compare.run": "Run comparison",
+  "compare.running": "Comparing…",
+  "compare.loading": "Calculating strategy comparison…",
+  "compare.empty": "Select strategies and run the comparison.",
+  "compare.commonRange": "Common comparison range",
+  "compare.benchmark": "Excess-return benchmark",
+  "compare.skipped": "Skipped strategies",
+  "compare.invalidCapital": "Initial capital must be a positive integer (KRW).",
+  "compare.invalidDateRange": "Start date cannot be later than end date.",
+  "compare.colStrategy": "Strategy",
+  "compare.colCagr": "After-tax CAGR",
+  "compare.colExcessSharpe": "Excess Sharpe",
+  "compare.colMdd": "MDD",
+  "compare.colCalmar": "Calmar",
+  "compare.colTurnover": "Annual turnover",
+  "compare.colCostsTax": "Costs + tax",
+  "compare.colLotDrag": "1M lot drag",
+  "compare.colCapFit": "Cap fit",
+  "compare.colWalkForward": "Walk-forward (+excess Sharpe)",
+  "compare.lotDragWarning": "Above 6% warning",
+  "compare.cap500kOk": "500k fit",
+  "compare.cap500kNo": "500k no",
+  "compare.cap750kOk": "750k fit",
+  "compare.cap750kNo": "750k no",
+  "compare.wfNone": "Not included",
+  "compare.wfFolds": "{positive}/{total} positive folds",
+  "compare.wfExpandHint": "Click a row to expand yearly walk-forward folds.",
+  "compare.foldTitle": "{strategy} walk-forward folds",
+  "compare.foldEmpty": "No walk-forward folds to display.",
+  "compare.colFold": "Fold",
+  "compare.colTestStart": "Test start",
+  "compare.colTestEnd": "Test end",
+  "compare.colFoldCagr": "Fold CAGR",
+  "compare.colFoldExcessSharpe": "Fold excess Sharpe",
+  "compare.colFoldMdd": "Fold MDD",
+  "compare.colFoldTurnover": "Fold turnover",
+  "compare.colFoldTax": "Fold tax",
+  "compare.colFoldLotDrag": "Fold lot drag",
+  "compare.skipReason.UNKNOWN_STRATEGY": "Unknown strategy",
+  "compare.skipReason.NOT_RUST_BUILTIN": "Not a Rust builtin",
+  "compare.skipReason.MISSING_CURATED_BARS": "Missing curated bars",
+  "compare.skipReason.INVALID_DEFINITION": "Invalid strategy definition",
 
   "execution.title": "Order execution & reconciliation",
   "execution.subtitle": "The KIS VTS mock account and credential-free manual live_journal are separated.",
@@ -800,6 +1004,24 @@ const en: Record<MessageKey, string> = {
   "vts.invalidDate": "Execution date must be YYYY-MM-DD.",
   "vts.invalidPublication": "publication_id is required.",
   "vts.invalidControl": "Check the VTS safety control values.",
+  "vts.binding": "Active strategy binding",
+  "vts.bindingHint": "Strategy changes and execution mode changes require TOTP step-up and no active intent.",
+  "vts.activeStrategy": "Active strategy",
+  "vts.executionMode": "Execution mode",
+  "vts.executionMode.MANUAL_OTP": "Manual OTP approval (MANUAL_OTP)",
+  "vts.executionMode.SCHEDULED_AUTO": "Scheduled auto-propose (SCHEDULED_AUTO)",
+  "vts.allowedSymbols": "Executor independent whitelist",
+  "vts.allowedSymbolsCount": "{count} allowed symbols",
+  "vts.allowedSymbolsHint": "The executor re-validates this whitelist independently of order intents.",
+  "vts.shrinkWhitelist": "Shrink to active strategy universe",
+  "vts.autoProposeStatus": "Latest auto-propose",
+  "vts.autoProposeDate": "Date",
+  "vts.autoProposeOutcome": "Outcome",
+  "vts.autoProposeAt": "Recorded at",
+  "vts.autoProposeNone": "No auto-propose run has been recorded yet.",
+  "vts.intentApprovalMode": "Approval mode",
+  "vts.intentSignalSource": "Signal source",
+  "vts.bindingSaved": "Strategy binding and safety controls saved.",
 
   "journal.title": "Manual live_journal (credential-free MTS assist)",
   "journal.planTitle": "Generate order sheet",
@@ -1123,23 +1345,55 @@ export const PROFILES: readonly ProfileId[] = [
   "zero_cost",
 ];
 
-const STRATEGY_KEYS: Record<StrategyId, MessageKey> = {
-  buy_and_hold: "strategy.buy_and_hold",
-  inverse_volatility: "strategy.inverse_volatility",
-  trend_following: "strategy.trend_following",
-  relative_momentum: "strategy.relative_momentum",
-  dual_momentum: "strategy.dual_momentum",
-  equal_weight: "strategy.equal_weight",
-};
+export interface StrategyOptionLike {
+  strategy_id: string;
+  display_name_ko: string;
+  display_name_en: string;
+  strategy_family?: StrategyFamily;
+  status?: StrategyStatus;
+}
 
-const STRATEGY_DESC_KEYS: Record<StrategyId, MessageKey> = {
-  buy_and_hold: "strategy.desc.buy_and_hold",
-  inverse_volatility: "strategy.desc.inverse_volatility",
-  trend_following: "strategy.desc.trend_following",
-  relative_momentum: "strategy.desc.relative_momentum",
-  dual_momentum: "strategy.desc.dual_momentum",
-  equal_weight: "strategy.desc.equal_weight",
-};
+export interface StrategyFamilyGroup {
+  family: StrategyFamily;
+  options: StrategyOptionLike[];
+}
+
+export function groupStrategiesByFamily(
+  options: readonly StrategyOptionLike[],
+): StrategyFamilyGroup[] {
+  const grouped = new Map<StrategyFamily, StrategyOptionLike[]>();
+  for (const option of options) {
+    const family = option.strategy_family ?? "ETF11_BASELINE";
+    const group = grouped.get(family);
+    if (group) {
+      group.push(option);
+    } else {
+      grouped.set(family, [option]);
+    }
+  }
+  const ordered: StrategyFamilyGroup[] = [];
+  for (const family of STRATEGY_FAMILY_ORDER) {
+    const group = grouped.get(family);
+    if (group && group.length > 0) {
+      ordered.push({ family, options: group });
+      grouped.delete(family);
+    }
+  }
+  for (const [family, group] of grouped.entries()) {
+    if (group.length > 0) {
+      ordered.push({ family, options: group });
+    }
+  }
+  return ordered;
+}
+
+export const FALLBACK_STRATEGY_OPTIONS: readonly StrategyOptionLike[] =
+  STRATEGIES.map((strategy_id) => ({
+    strategy_id,
+    display_name_ko: "",
+    display_name_en: "",
+    strategy_family: "ETF11_BASELINE",
+  }));
 
 const PROFILE_KEYS: Record<ProfileId, MessageKey> = {
   isa_15bp_buf200: "profile.isa_15bp_buf200",
@@ -1165,12 +1419,40 @@ const CONDITION_KEYS: Record<StockCondition, MessageKey> = {
   Bearish: "condition.Bearish",
 };
 
-export function strategyLabel(locale: Locale, id: StrategyId): string {
-  return t(locale, STRATEGY_KEYS[id]);
+export function strategyLabel(
+  locale: Locale,
+  id: string,
+  definition?: StrategyOptionLike,
+): string {
+  if (definition) {
+    const preferred =
+      locale === "ko" ? definition.display_name_ko : definition.display_name_en;
+    if (preferred && preferred.trim().length > 0) {
+      return preferred;
+    }
+  }
+  const key = `strategy.${id}`;
+  return isMessageKey(key) ? t(locale, key) : id;
 }
 
-export function strategyDescription(locale: Locale, id: StrategyId): string {
-  return t(locale, STRATEGY_DESC_KEYS[id]);
+export function strategyDescription(locale: Locale, id: string): string {
+  const key = `strategy.desc.${id}`;
+  return isMessageKey(key) ? t(locale, key) : id;
+}
+
+export function strategyFamilyLabel(locale: Locale, family: StrategyFamily): string {
+  const key: MessageKey = `family.${family}`;
+  return t(locale, key);
+}
+
+export function strategyStatusLabel(locale: Locale, status: StrategyStatus): string {
+  const key: MessageKey = `strategyStatus.${status}`;
+  return t(locale, key);
+}
+
+export function skipReasonLabel(locale: Locale, reason: SkipReason): string {
+  const key: MessageKey = `compare.skipReason.${reason}`;
+  return t(locale, key);
 }
 
 export function profileLabel(locale: Locale, id: ProfileId): string {

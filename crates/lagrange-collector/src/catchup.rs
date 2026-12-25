@@ -13,8 +13,14 @@ use lagrange_core::domain::{
 use lagrange_core::etf11::{
     Etf11Error, Etf11Panel, Etf11StrategyId, Etf11TargetSnapshot, Reason, compute_etf11_target,
 };
+use lagrange_core::registry::{
+    RegistryError, StrategyDefinition, StrategyEngineKind, StrategyPanel, StrategyRegistry,
+    StrategyStatus, compute_builtin_strategy_target, parse_allowed_symbols_json,
+};
 use lagrange_core::stock_v2::{StockV2AdmittedInput, StockV2Error, StockV2SignalSnapshot};
-use lagrange_store::db::{DbError, NewEtf11Publication, PgAppRepo, StockUniverseRow};
+use lagrange_store::db::{
+    DbError, NewEtf11Publication, PgAppRepo, StockUniverseRow, StrategyRegistryRow,
+};
 use lagrange_store::parquet::{
     CuratedBarRow, ReadOnlyDataRoot, StoreError, WritableDataRoot, bars_partition_path,
 };
@@ -42,6 +48,8 @@ pub enum CatchupError {
     Etf11(#[from] Etf11Error),
     #[error(transparent)]
     StockV2(#[from] StockV2Error),
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
     #[error("halted non-cash corporate action {class} for {symbol}")]
     HaltedNonCashCorporateAction {
         class: KsdActionClass,
@@ -63,6 +71,8 @@ pub enum CatchupError {
     OverlapChanged { symbol: String, date: TradingDate },
     #[error("missing required data: {0}")]
     MissingData(&'static str),
+    #[error("invalid input: {0}")]
+    InvalidInput(&'static str),
     #[error("serialization error")]
     Serialization,
     #[error("arithmetic overflow")]
@@ -134,6 +144,7 @@ pub struct CatchUpSummary {
     pub etf11_publications: usize,
     pub stock_v2_snapshot_published: bool,
     pub isolated_symbols: Vec<String>,
+    pub skipped_unbackfilled_strategies: Vec<String>,
     pub kis_get_count: u32,
 }
 
@@ -345,6 +356,14 @@ pub fn compute_etf11_publications_from_root(
         Err(error) => return Err(error.into()),
     };
 
+    let allowed_universe_sha256 = Some(
+        ContentHash::from_bytes(
+            &serde_json::to_vec(&KR_ETF_CORE_INSTRUMENTS)
+                .map_err(|_| CatchupError::Serialization)?,
+        )
+        .as_str()
+        .to_owned(),
+    );
     let mut publications = Vec::with_capacity(Etf11StrategyId::ALL.len());
     for strategy in Etf11StrategyId::ALL {
         let snapshot = compute_etf11_target(strategy, &panel, as_of)?;
@@ -359,6 +378,84 @@ pub fn compute_etf11_publications_from_root(
             portfolio_reasons_json: etf11_reasons_json(&snapshot.portfolio_reasons),
             data_manifest_sha256: data_manifest_sha256.clone(),
             target_snapshot_sha256: snapshot.target_snapshot_sha256.as_str().to_owned(),
+            signal_source: "RULE_ENGINE".to_owned(),
+            allowed_universe_sha256: allowed_universe_sha256.clone(),
+        });
+    }
+    Ok(publications)
+}
+
+/// Computes one publication per active registered `RUST_BUILTIN` strategy
+/// from the same curated strategy panel.
+pub fn compute_registered_publications_from_root(
+    root: &ReadOnlyDataRoot,
+    strategies: &[StrategyRegistryRow],
+    as_of: TradingDate,
+) -> Result<Vec<NewEtf11Publication>, CatchupError> {
+    if strategies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut universe = BTreeSet::new();
+    for row in strategies {
+        for instrument in parse_allowed_symbols_json(&row.allowed_universe_json)? {
+            universe.insert(instrument);
+        }
+    }
+    let mut bars = BTreeMap::new();
+    for instrument in universe {
+        let rows = load_latest_curated_rows(root, &instrument)?;
+        if rows.is_empty() {
+            return Err(CatchupError::MissingData("strategy_curated_bars"));
+        }
+        let mut series = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.instrument_id != instrument {
+                return Err(CatchupError::InvalidResponse("instrument_id"));
+            }
+            series.push(curated_row_to_daily(&row)?);
+        }
+        series.sort_by_key(|bar| bar.trading_date);
+        if series
+            .windows(2)
+            .any(|pair| pair[0].trading_date >= pair[1].trading_date)
+        {
+            return Err(CatchupError::DuplicateBarDate);
+        }
+        bars.insert(instrument, series);
+    }
+    let panel = StrategyPanel::new(bars)?;
+    let data_manifest_sha256 = match root.verify_raw_manifest("kis", "kr") {
+        Ok(report) => report.manifest_sha256.as_str().to_owned(),
+        Err(StoreError::Raw(RawStoreError::ManifestNotFound { .. })) => ContentHash::from_bytes(
+            &serde_json::to_vec(panel.bars()).map_err(|_| CatchupError::Serialization)?,
+        )
+        .as_str()
+        .to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+
+    let core_registry = StrategyRegistry::builtin();
+    let mut publications = Vec::with_capacity(strategies.len());
+    for row in strategies {
+        let definition = row.to_definition()?;
+        let core_definition = core_registry
+            .definition(&row.strategy_id)
+            .ok_or_else(|| RegistryError::UnknownStrategy(row.strategy_id.clone()))?;
+        verify_strategy_universe_consistency(row, &definition, core_definition)?;
+        let snapshot = compute_builtin_strategy_target(&row.strategy_id, &panel, as_of)?;
+        let cash_weight_ppm =
+            i32::try_from(snapshot.cash_weight_ppm.get()).map_err(|_| CatchupError::Arithmetic)?;
+        publications.push(NewEtf11Publication {
+            as_of: as_of.as_naive(),
+            strategy_id: snapshot.strategy_id.clone(),
+            strategy_version: snapshot.strategy_version.clone(),
+            cash_weight_ppm,
+            targets_json: etf11_targets_json(&snapshot),
+            portfolio_reasons_json: etf11_reasons_json(&snapshot.portfolio_reasons),
+            data_manifest_sha256: data_manifest_sha256.clone(),
+            target_snapshot_sha256: snapshot.target_snapshot_sha256.as_str().to_owned(),
+            signal_source: "RULE_ENGINE".to_owned(),
+            allowed_universe_sha256: Some(row.allowed_universe_sha256.clone()),
         });
     }
     Ok(publications)
@@ -379,6 +476,111 @@ pub fn confirmed_etf11_as_of(now_utc: DateTime<Utc>) -> TradingDate {
 fn kst_time(now_utc: DateTime<Utc>) -> DateTime<FixedOffset> {
     let offset = FixedOffset::east_opt(9 * 3600).expect("valid KST offset");
     now_utc.with_timezone(&offset)
+}
+
+/// Fail-closed guard for `catch-up`: an active collectible strategy universe
+/// must already have curated history from `backfill-etf` before any one-day
+/// incremental fetch or publication is allowed to run.
+pub(crate) fn ensure_initial_backfill_present(
+    root: &ReadOnlyDataRoot,
+    universe: &BTreeSet<InstrumentId>,
+) -> Result<(), CatchupError> {
+    for instrument in universe {
+        if load_latest_curated_rows(root, instrument)?.is_empty() {
+            return Err(CatchupError::MissingData("initial_backfill_required"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_strategy_universe_consistency(
+    row: &StrategyRegistryRow,
+    definition: &StrategyDefinition,
+    core_definition: &StrategyDefinition,
+) -> Result<(), CatchupError> {
+    let expected = core_definition.allowed_universe_sha256();
+    if row.allowed_universe_sha256 != expected.as_str()
+        || definition.allowed_universe_sha256() != expected
+    {
+        return Err(RegistryError::UniverseMismatch {
+            strategy_id: row.strategy_id.clone(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Etf11CatchupPlan {
+    ready_strategies: Vec<StrategyRegistryRow>,
+    universe: BTreeSet<InstrumentId>,
+    skipped_unbackfilled_strategies: Vec<String>,
+}
+
+fn plan_etf11_catchup(
+    root: &ReadOnlyDataRoot,
+    registry_rows: &[StrategyRegistryRow],
+) -> Result<Etf11CatchupPlan, CatchupError> {
+    let mut active = Vec::new();
+    for row in registry_rows {
+        let definition = row.to_definition()?;
+        if definition.engine_kind == StrategyEngineKind::RustBuiltin
+            && definition.status.is_collectible()
+        {
+            active.push((row.clone(), definition));
+        }
+    }
+    let had_collectible = !active.is_empty();
+    let core_registry = StrategyRegistry::builtin();
+    let mut curated_presence: BTreeMap<InstrumentId, bool> = BTreeMap::new();
+    let mut ready_strategies = Vec::new();
+    let mut universe = BTreeSet::new();
+    let mut skipped_unbackfilled_strategies = Vec::new();
+    for (row, definition) in active {
+        let mut unbackfilled = false;
+        for instrument in &definition.allowed_universe {
+            let present = match curated_presence.get(instrument) {
+                Some(present) => *present,
+                None => {
+                    let present = !load_latest_curated_rows(root, instrument)?.is_empty();
+                    curated_presence.insert(instrument.clone(), present);
+                    present
+                }
+            };
+            if !present {
+                unbackfilled = true;
+            }
+        }
+        if unbackfilled {
+            match definition.status {
+                StrategyStatus::VtsEligible | StrategyStatus::LiveEligible => {
+                    return Err(CatchupError::MissingData("initial_backfill_required"));
+                }
+                StrategyStatus::Shadow => {
+                    skipped_unbackfilled_strategies.push(row.strategy_id.clone());
+                }
+                StrategyStatus::Research | StrategyStatus::Deprecated => {}
+            }
+            continue;
+        }
+        let core_definition = core_registry
+            .definition(&row.strategy_id)
+            .ok_or_else(|| RegistryError::UnknownStrategy(row.strategy_id.clone()))?;
+        verify_strategy_universe_consistency(&row, &definition, core_definition)?;
+        universe.extend(definition.allowed_universe.iter().cloned());
+        ready_strategies.push(row);
+    }
+    if !had_collectible {
+        for symbol in KR_ETF_CORE_INSTRUMENTS {
+            universe.insert(InstrumentId::parse(symbol)?);
+        }
+    }
+    ensure_initial_backfill_present(root, &universe)?;
+    Ok(Etf11CatchupPlan {
+        ready_strategies,
+        universe,
+        skipped_unbackfilled_strategies,
+    })
 }
 
 pub async fn run_catchup<T: HttpTransport>(
@@ -443,6 +645,7 @@ async fn run_catchup_inner<T: HttpTransport>(
         etf11_publications: 0,
         stock_v2_snapshot_published: false,
         isolated_symbols: Vec::new(),
+        skipped_unbackfilled_strategies: Vec::new(),
         kis_get_count: 0,
     };
 
@@ -505,56 +708,77 @@ async fn run_etf11_phase<T: HttpTransport>(
     as_of: TradingDate,
     summary: &mut CatchUpSummary,
 ) -> Result<(), CatchupError> {
-    let last_curated = latest_curated_etf11_date(&root.as_read_only())?;
-    let last_db = repo
-        .latest_etf11_as_of()
-        .await?
-        .map(TradingDate::from_naive);
+    let registry = repo.list_strategy_registry().await?;
+    let plan = plan_etf11_catchup(&root.as_read_only(), &registry)?;
+    summary
+        .skipped_unbackfilled_strategies
+        .extend(plan.skipped_unbackfilled_strategies);
 
-    let need_fetch = last_curated.is_none_or(|date| date < as_of);
-    if need_fetch {
-        let start = match last_curated {
-            Some(date) => date.checked_add_days(1)?,
-            None => as_of,
-        };
-        if start <= as_of {
-            fetch_and_persist_etf11_bars(root, client, start, as_of).await?;
+    let mut need_fetch = Vec::new();
+    for instrument in &plan.universe {
+        let rows = load_latest_curated_rows(&root.as_read_only(), instrument)?;
+        if rows.last().is_none_or(|row| row.trading_date < as_of) {
+            need_fetch.push(instrument.clone());
         }
     }
+    if !need_fetch.is_empty() {
+        fetch_and_persist_symbol_bars(root, client, &need_fetch, as_of).await?;
+    }
 
-    // Always publish to DB when `etf11_publications` does not yet have `as_of`
-    // (for example on cold cutover where curated Parquet is already up to date).
-    if last_db != Some(as_of) {
-        let publications = compute_etf11_publications_from_root(&root.as_read_only(), as_of)?;
+    let mut needs_publish = false;
+    for row in &plan.ready_strategies {
+        if repo
+            .get_etf11_publication(&row.strategy_id, Some(as_of.as_naive()))
+            .await?
+            .is_none()
+        {
+            needs_publish = true;
+            break;
+        }
+    }
+    if needs_publish {
+        let publications = compute_registered_publications_from_root(
+            &root.as_read_only(),
+            &plan.ready_strategies,
+            as_of,
+        )?;
         let published = repo.publish_etf11_batch(&publications).await?;
         summary.etf11_publications += published.len();
     }
     Ok(())
 }
 
-async fn fetch_and_persist_etf11_bars<T: HttpTransport>(
+async fn fetch_and_persist_symbol_bars<T: HttpTransport>(
     root: &WritableDataRoot,
     client: &KisReadClient<T>,
-    earliest: TradingDate,
+    instruments: &[InstrumentId],
     latest: TradingDate,
 ) -> Result<(), CatchupError> {
     let mut raw_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut fetched: BTreeMap<InstrumentId, Vec<(ParsedBar, ContentHash)>> = BTreeMap::new();
-    for symbol in KR_ETF_CORE_INSTRUMENTS {
-        let instrument = InstrumentId::parse(symbol)?;
+    for instrument in instruments {
+        let existing = load_latest_curated_rows(&root.as_read_only(), instrument)?;
+        let earliest = match existing.last() {
+            Some(row) => row.trading_date.checked_add_days(1)?,
+            None => latest,
+        };
+        if earliest > latest {
+            continue;
+        }
+        let symbol = instrument.canonical();
         let daily_replies = client
-            .fetch_daily_bars(&instrument, earliest, latest, "1")
+            .fetch_daily_bars(instrument, earliest, latest, "1")
             .await?;
         let ksd_pages = client
-            .fetch_etf11_ksd_actions(&instrument, earliest, latest)
+            .fetch_etf11_ksd_actions(instrument, earliest, latest)
             .await?;
         inspect_ksd_actions(&ksd_pages)?;
-        let reference = client.fetch_reference_price(&instrument).await?;
+        let reference = client.fetch_reference_price(instrument).await?;
 
         let mut symbol_bars = Vec::new();
         for (index, reply) in daily_replies.into_iter().enumerate() {
             let raw_hash = ContentHash::from_bytes(&reply.body);
-            for bar in parse_kis_daily_bars(&instrument, &reply.body)? {
+            for bar in parse_kis_daily_bars(instrument, &reply.body)? {
                 if bar.trading_date >= earliest && bar.trading_date <= latest {
                     symbol_bars.push((bar, raw_hash.clone()));
                 }
@@ -571,7 +795,10 @@ async fn fetch_and_persist_etf11_bars<T: HttpTransport>(
                 page.body,
             ));
         }
-        fetched.insert(instrument, symbol_bars);
+        fetched.insert(instrument.clone(), symbol_bars);
+    }
+    if raw_files.is_empty() {
+        return Ok(());
     }
 
     let entry = {
@@ -586,50 +813,64 @@ async fn fetch_and_persist_etf11_bars<T: HttpTransport>(
 
     for (instrument, bars) in fetched {
         let existing = load_latest_curated_rows(&root.as_read_only(), &instrument)?;
-        let existing_daily = existing
-            .iter()
-            .map(curated_row_to_daily)
-            .collect::<Result<Vec<_>, _>>()?;
-        let incoming_daily = bars
-            .iter()
-            .map(|(bar, _)| bar.as_daily_bar())
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(date) = detect_stock_v2_overlap_conflict(&existing_daily, &incoming_daily) {
-            return Err(CatchupError::OverlapChanged {
-                symbol: instrument.canonical(),
-                date,
-            });
-        }
-        let mut by_date = existing
-            .into_iter()
-            .map(|row| (row.trading_date, row))
-            .collect::<BTreeMap<_, _>>();
-        let mut affected_years = BTreeSet::new();
-        for (bar, raw_hash) in &bars {
-            if by_date.contains_key(&bar.trading_date) {
-                continue;
-            }
-            affected_years.insert(bar.trading_date.as_naive().year());
-            by_date.insert(
-                bar.trading_date,
-                parsed_to_curated_row(bar, raw_hash.clone(), &batch_id, ingested_at)?,
-            );
-        }
-        for year in affected_years {
-            let year_rows = by_date
-                .values()
-                .filter(|row| row.trading_date.as_naive().year() == year)
-                .cloned()
-                .collect::<Vec<_>>();
-            let current_version =
-                latest_version(root.as_read_only().root(), &instrument, year)?.unwrap_or(0);
-            let next_version = current_version
-                .checked_add(1)
-                .ok_or(CatchupError::Arithmetic)?;
-            write_curated_rows_for_version(root, &instrument, next_version, &year_rows)?;
-        }
+        merge_and_write_curated_rows(root, &instrument, existing, &bars, &batch_id, ingested_at)?;
     }
     Ok(())
+}
+
+pub(crate) fn merge_and_write_curated_rows(
+    root: &WritableDataRoot,
+    instrument: &InstrumentId,
+    existing: Vec<CuratedBarRow>,
+    incoming: &[(ParsedBar, ContentHash)],
+    batch_id: &str,
+    ingested_at: UtcTimestamp,
+) -> Result<usize, CatchupError> {
+    let existing_daily = existing
+        .iter()
+        .map(curated_row_to_daily)
+        .collect::<Result<Vec<_>, _>>()?;
+    let incoming_daily = incoming
+        .iter()
+        .map(|(bar, _)| bar.as_daily_bar())
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(date) = detect_stock_v2_overlap_conflict(&existing_daily, &incoming_daily) {
+        return Err(CatchupError::OverlapChanged {
+            symbol: instrument.canonical(),
+            date,
+        });
+    }
+    let mut by_date = existing
+        .into_iter()
+        .map(|row| (row.trading_date, row))
+        .collect::<BTreeMap<_, _>>();
+    let mut affected_years = BTreeSet::new();
+    let mut added_count = 0usize;
+    for (bar, raw_hash) in incoming {
+        if by_date.contains_key(&bar.trading_date) {
+            continue;
+        }
+        affected_years.insert(bar.trading_date.as_naive().year());
+        by_date.insert(
+            bar.trading_date,
+            parsed_to_curated_row(bar, raw_hash.clone(), batch_id, ingested_at)?,
+        );
+        added_count += 1;
+    }
+    for year in affected_years {
+        let year_rows = by_date
+            .values()
+            .filter(|row| row.trading_date.as_naive().year() == year)
+            .cloned()
+            .collect::<Vec<_>>();
+        let current_version =
+            latest_version(root.as_read_only().root(), instrument, year)?.unwrap_or(0);
+        let next_version = current_version
+            .checked_add(1)
+            .ok_or(CatchupError::Arithmetic)?;
+        write_curated_rows_for_version(root, instrument, next_version, &year_rows)?;
+    }
+    Ok(added_count)
 }
 
 async fn run_stock_v2_phase<T: HttpTransport>(
@@ -930,7 +1171,9 @@ pub fn read_stock_v2_curated_rows(
     Ok(rows)
 }
 
-fn error_run_fields(error: &CatchupError) -> (&'static str, Option<String>, Option<String>) {
+pub(crate) fn error_run_fields(
+    error: &CatchupError,
+) -> (&'static str, Option<String>, Option<String>) {
     match error {
         CatchupError::HaltedNonCashCorporateAction { class, .. } => {
             let code = class.halt_code().to_owned();
@@ -964,6 +1207,7 @@ fn error_code(error: &CatchupError) -> &'static str {
         CatchupError::Domain(_) => "DOMAIN_INVALID",
         CatchupError::Etf11(_) => "ETF11_ENGINE_FAILED",
         CatchupError::StockV2(_) => "STOCK_V2_ENGINE_FAILED",
+        CatchupError::Registry(_) => "STRATEGY_REGISTRY_FAILED",
         CatchupError::HaltedNonCashCorporateAction { class, .. } => class.halt_code(),
         CatchupError::MalformedJson => "MALFORMED_JSON",
         CatchupError::InvalidResponse(_) => "INVALID_RESPONSE",
@@ -973,6 +1217,7 @@ fn error_code(error: &CatchupError) -> &'static str {
         CatchupError::DuplicateBarDate => "DUPLICATE_BAR_DATE",
         CatchupError::OverlapChanged { .. } => OVERLAP_CHANGED_CODE,
         CatchupError::MissingData(_) => "MISSING_DATA",
+        CatchupError::InvalidInput(_) => "INVALID_INPUT",
         CatchupError::Serialization => "SERIALIZATION_FAILED",
         CatchupError::Arithmetic => "ARITHMETIC_OVERFLOW",
         CatchupError::Io(_) => "IO_FAILED",
@@ -1298,22 +1543,6 @@ pub(crate) fn load_latest_curated_rows(
     }
     rows.sort_by_key(|row| row.trading_date);
     Ok(rows)
-}
-
-fn latest_curated_etf11_date(root: &ReadOnlyDataRoot) -> Result<Option<TradingDate>, CatchupError> {
-    let mut latest_common: Option<TradingDate> = None;
-    for symbol in KR_ETF_CORE_INSTRUMENTS {
-        let instrument = InstrumentId::parse(symbol)?;
-        let rows = load_latest_curated_rows(root, &instrument)?;
-        let Some(last) = rows.last().map(|row| row.trading_date) else {
-            return Ok(None);
-        };
-        latest_common = Some(match latest_common {
-            Some(current) => current.min(last),
-            None => last,
-        });
-    }
-    Ok(latest_common)
 }
 
 pub(crate) fn write_curated_rows_for_version(
@@ -1761,6 +1990,147 @@ mod tests {
             .find(|item| item["instrument_id"].as_str() == Some("069500.KRX"))
             .expect("benchmark");
         assert_eq!(target_069500["target_weight_ppm"].as_u64(), Some(1_000_000));
+    }
+
+    #[test]
+    fn catchup_rejects_unbackfilled_active_strategy_symbol() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = WritableDataRoot::open(dir.path()).expect("open");
+        let populated = instrument("069500.KRX");
+        let unbackfilled = instrument("305080.KRX");
+        let rows = vec![curated_row(&populated, date(2024, 1, 2), "100.0000", 1_000)];
+        writer
+            .write_bars_partition("kr", &populated, 2024, 1, &rows)
+            .expect("write");
+        let mut universe = BTreeSet::new();
+        universe.insert(populated);
+        universe.insert(unbackfilled);
+        let error = ensure_initial_backfill_present(&writer.as_read_only(), &universe)
+            .expect_err("unbackfilled symbol must fail closed");
+        assert!(matches!(
+            error,
+            CatchupError::MissingData("initial_backfill_required")
+        ));
+    }
+
+    fn registry_row_from_definition(
+        definition: &StrategyDefinition,
+        status: StrategyStatus,
+    ) -> StrategyRegistryRow {
+        let allowed_universe = definition
+            .allowed_universe
+            .iter()
+            .map(InstrumentId::canonical)
+            .collect::<Vec<_>>();
+        let now = DateTime::<Utc>::from_timestamp(0, 0).expect("epoch");
+        StrategyRegistryRow {
+            strategy_id: definition.strategy_id.clone(),
+            engine_kind: definition.engine_kind.as_str().to_owned(),
+            strategy_family: definition.strategy_family.as_str().to_owned(),
+            strategy_version: definition.strategy_version.clone(),
+            display_name_ko: definition.display_name_ko.clone(),
+            display_name_en: definition.display_name_en.clone(),
+            status: status.as_str().to_owned(),
+            rebalance_cadence: definition.rebalance_cadence.as_str().to_owned(),
+            allowed_universe_json: json!(allowed_universe),
+            allowed_universe_sha256: definition.allowed_universe_sha256().as_str().to_owned(),
+            max_active_positions: i32::from(definition.max_active_positions),
+            max_single_weight_ppm: i32::try_from(definition.max_single_weight_ppm)
+                .expect("fits i32"),
+            min_recommended_nav_krw: definition.min_recommended_nav_krw,
+            return_basis: definition.return_basis.as_str().to_owned(),
+            params_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn populate_curated_symbols(root: &WritableDataRoot, symbols: &[&str]) {
+        for symbol in symbols {
+            let instrument = instrument(symbol);
+            let rows = vec![curated_row(
+                &instrument,
+                date(2024, 1, 2),
+                "100.0000",
+                1_000,
+            )];
+            root.write_bars_partition("kr", &instrument, 2024, 1, &rows)
+                .expect("write curated row");
+        }
+    }
+
+    #[test]
+    fn catchup_skips_unbackfilled_shadow_without_blocking_vts_eligible() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = WritableDataRoot::open(dir.path()).expect("open");
+        populate_curated_symbols(&writer, &KR_ETF_CORE_INSTRUMENTS);
+        let definitions = lagrange_core::registry::builtin_strategy_definitions();
+        let buy_and_hold = definitions
+            .iter()
+            .find(|definition| definition.strategy_id == "buy_and_hold")
+            .expect("buy_and_hold definition");
+        let shadow = definitions
+            .iter()
+            .find(|definition| definition.strategy_id == "vaa_g4_top2_kr")
+            .expect("vaa_g4_top2_kr definition");
+        let rows = vec![
+            registry_row_from_definition(buy_and_hold, StrategyStatus::VtsEligible),
+            registry_row_from_definition(shadow, StrategyStatus::Shadow),
+        ];
+        let plan = plan_etf11_catchup(&writer.as_read_only(), &rows)
+            .expect("shadow strategy must not block catch-up");
+        assert_eq!(plan.ready_strategies.len(), 1);
+        assert_eq!(plan.ready_strategies[0].strategy_id, "buy_and_hold");
+        assert_eq!(
+            plan.skipped_unbackfilled_strategies,
+            vec!["vaa_g4_top2_kr".to_owned()]
+        );
+        for symbol in KR_ETF_CORE_INSTRUMENTS {
+            assert!(plan.universe.contains(&instrument(symbol)));
+        }
+        assert!(!plan.universe.contains(&instrument("195980.KRX")));
+        assert!(!plan.universe.contains(&instrument("305080.KRX")));
+    }
+
+    #[test]
+    fn catchup_fails_closed_when_vts_eligible_strategy_is_unbackfilled() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = WritableDataRoot::open(dir.path()).expect("open");
+        populate_curated_symbols(&writer, &KR_ETF_CORE_INSTRUMENTS[..10]);
+        let definition = lagrange_core::registry::builtin_strategy_definitions()
+            .into_iter()
+            .find(|definition| definition.strategy_id == "buy_and_hold")
+            .expect("buy_and_hold definition");
+        let rows = vec![registry_row_from_definition(
+            &definition,
+            StrategyStatus::VtsEligible,
+        )];
+        let error = plan_etf11_catchup(&writer.as_read_only(), &rows)
+            .expect_err("unbackfilled VTS_ELIGIBLE must fail closed");
+        assert!(matches!(
+            error,
+            CatchupError::MissingData("initial_backfill_required")
+        ));
+    }
+
+    #[test]
+    fn catchup_rejects_db_universe_hash_mismatch_before_publishing() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = WritableDataRoot::open(dir.path()).expect("open");
+        populate_curated_symbols(&writer, &KR_ETF_CORE_INSTRUMENTS);
+        let definition = lagrange_core::registry::builtin_strategy_definitions()
+            .into_iter()
+            .find(|definition| definition.strategy_id == "buy_and_hold")
+            .expect("buy_and_hold definition");
+        let mut row = registry_row_from_definition(&definition, StrategyStatus::VtsEligible);
+        row.allowed_universe_sha256 = format!("sha256:{}", "f".repeat(64));
+        let error = plan_etf11_catchup(&writer.as_read_only(), &[row])
+            .expect_err("universe mismatch must fail closed");
+        assert!(matches!(
+            error,
+            CatchupError::Registry(RegistryError::UniverseMismatch { ref strategy_id })
+                if strategy_id == "buy_and_hold"
+        ));
     }
 
     #[test]

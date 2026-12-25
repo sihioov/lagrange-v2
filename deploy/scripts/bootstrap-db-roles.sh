@@ -3,8 +3,8 @@
 #
 # Creates/updates the three least-privilege roles (migrator, app, vts_executor)
 # with passwords read from Docker secret files, makes migrator the owner of the
-# public schema, then applies crates/lagrange-store/migrations/0001_init.sql as
-# migrator (skipped if the schema is already present).
+# public schema, then applies crates/lagrange-store/migrations/*.sql in sorted
+# order as migrator, tracking applied versions in schema_migrations.
 #
 # Passwords are read from files and streamed to psql over stdin; they are never
 # printed, logged, or placed in a process argument list.
@@ -25,7 +25,7 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 
 COMPOSE_FILE="${COMPOSE_FILE:-$REPO_ROOT/deploy/compose.yml}"
 SECRETS_DIR="${LAGRANGE_SECRETS_DIR:-/etc/lagrange-v2/secrets}"
-MIGRATION_FILE="${MIGRATION_FILE:-$REPO_ROOT/crates/lagrange-store/migrations/0001_init.sql}"
+MIGRATIONS_DIR="${MIGRATIONS_DIR:-$REPO_ROOT/crates/lagrange-store/migrations}"
 DB_NAME="lagrange_v2"
 
 die() {
@@ -34,7 +34,11 @@ die() {
 }
 
 [ -f "$COMPOSE_FILE" ] || die "compose file not found: $COMPOSE_FILE"
-[ -f "$MIGRATION_FILE" ] || die "migration file not found: $MIGRATION_FILE"
+[ -d "$MIGRATIONS_DIR" ] || die "migrations directory not found: $MIGRATIONS_DIR"
+mapfile -t MIGRATION_FILES < <(
+    LC_ALL=C find "$MIGRATIONS_DIR" -maxdepth 1 -type f -name '*.sql' -print | LC_ALL=C sort
+)
+[ "${#MIGRATION_FILES[@]}" -gt 0 ] || die "no migration files found in: $MIGRATIONS_DIR"
 
 read_secret() {
     local name="$1"
@@ -110,12 +114,58 @@ done
 
 unset MIGRATOR_LIT APP_LIT VTS_LIT
 
-applied="$(compose_psql postgres -At -c "SELECT to_regclass('public.owner_auth_state') IS NOT NULL")"
-if [ "$applied" = "t" ]; then
-    printf 'Schema already initialized; skipping %s\n' "$MIGRATION_FILE"
-else
+ensure_schema_migrations() {
+    compose_psql migrator <<'SQL'
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+SQL
+}
+
+has_base="$(compose_psql postgres -At -c "SELECT to_regclass('public.owner_auth_state') IS NOT NULL")"
+has_migrations="$(compose_psql postgres -At -c "SELECT to_regclass('public.schema_migrations') IS NOT NULL")"
+
+if [ "$has_base" = "t" ]; then
+    # Upgrading an existing production 0001_init database: adopt the base
+    # schema atomically before applying any later migrations.
+    base_recorded="f"
+    if [ "$has_migrations" = "t" ]; then
+        base_recorded="$(compose_psql postgres -At -c \
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '0001_init')")"
+    fi
+    if [ "$base_recorded" != "t" ]; then
+        compose_psql migrator --single-transaction -f - <<'SQL'
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO schema_migrations (version) VALUES ('0001_init') ON CONFLICT (version) DO NOTHING;
+SQL
+        printf 'Recorded existing base schema as 0001_init\n'
+    fi
+fi
+
+ensure_schema_migrations
+
+for migration_file in "${MIGRATION_FILES[@]}"; do
+    migration_name="$(basename -- "$migration_file")"
+    migration_version="${migration_name%.sql}"
+    version_lit="$(sql_literal "$migration_version")"
+    applied="$(compose_psql postgres -At -c \
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $version_lit)")"
+    if [ "$applied" = "t" ]; then
+        printf 'Skipping already applied migration %s\n' "$migration_version"
+        continue
+    fi
+
+    # Apply the migration DDL and its schema_migrations record in ONE
+    # transaction so a partial migration can never be marked applied.
     # Local Unix-socket connections in the official postgres image use trust
     # auth, so migrator connects without putting a password in argv.
-    compose_psql migrator -f - < "$MIGRATION_FILE"
-    printf 'Applied %s as migrator\n' "$MIGRATION_FILE"
-fi
+    {
+        cat "$migration_file"
+        printf '\nINSERT INTO schema_migrations (version) VALUES (%s) ON CONFLICT (version) DO NOTHING;\n' "$version_lit"
+    } | compose_psql migrator --single-transaction -f -
+    printf 'Applied %s as migrator\n' "$migration_name"
+done

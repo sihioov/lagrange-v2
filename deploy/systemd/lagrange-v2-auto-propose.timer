@@ -1,0 +1,11 @@
+[Unit]
+Description=Lagrange v2 weekday pre-open auto-propose scheduler (08:40 KST)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:40:00 Asia/Seoul
+Persistent=false
+AccuracySec=30s
+Unit=lagrange-v2-auto-propose.service
+
+[Install]
+WantedBy=timers.target

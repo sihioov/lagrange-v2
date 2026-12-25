@@ -4,9 +4,11 @@ import {
   ApiContractError,
   ApiError,
   clearCsrfToken,
+  compareStrategies,
   createVtsIntent,
   fetchOpsStatus,
   fetchRecommendation,
+  fetchStrategies,
   fetchStockBars,
   fetchStocks,
   fetchVtsState,
@@ -79,7 +81,7 @@ describe("auth and CSRF", () => {
         metrics: {
           cagr: "0.12",
           sharpe: 1.1,
-          max_drawdown: "-0.08",
+          max_drawdown: "0.08",
           ending_nav: "12000000.0",
           total_costs: "15000",
           total_tax_paid: "25000",
@@ -237,7 +239,7 @@ describe("zod response contracts", () => {
           cagr: "0.123",
           annualized_volatility: "0.15",
           sharpe: 1.25,
-          max_drawdown: "-0.08",
+          max_drawdown: "0.08",
           ending_nav: "12345678.9",
           total_costs: "1000.5",
           total_tax_paid: "2000",
@@ -378,6 +380,86 @@ describe("zod response contracts", () => {
     expect(serialized).not.toContain("1234567890");
     expect(serialized).not.toContain("broker_order_no");
     expect(serialized).not.toContain("broker_branch_no");
+  });
+
+  it("parses the registered strategy list from /api/v1/strategies", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        strategies: [
+          {
+            strategy_id: "relative_momentum",
+            engine_kind: "RUST_BUILTIN",
+            strategy_family: "ETF11_BASELINE",
+            strategy_version: "1.0.0",
+            display_name_ko: "상대 모멘텀",
+            display_name_en: "Relative Momentum",
+            status: "VTS_ELIGIBLE",
+            rebalance_cadence: "MONTHLY_LAST_BDAY",
+            allowed_universe: ["069500.KRX", "102110.KRX"],
+            allowed_universe_sha256: `sha256:${"a".repeat(64)}`,
+            max_active_positions: 3,
+            max_single_weight_ppm: 333_300,
+            min_recommended_nav_krw: 1_000_000,
+            return_basis: "PRICE_RETURN_ONLY",
+          },
+        ],
+      }),
+    );
+
+    const strategies = await fetchStrategies();
+    const { url, init } = lastCall();
+    expect(url).toBe("/api/v1/strategies");
+    expect(init?.method).toBe("GET");
+    expect(strategies).toHaveLength(1);
+    expect(strategies[0]).toMatchObject({
+      strategy_id: "relative_momentum",
+      status: "VTS_ELIGIBLE",
+      rebalance_cadence: "MONTHLY_LAST_BDAY",
+      max_single_weight_ppm: 333_300,
+    });
+    expect(strategies[0]?.allowed_universe).toEqual(["069500.KRX", "102110.KRX"]);
+  });
+
+  it("parses extended VTS control binding and auto-propose fields", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        control: {
+          kill_switch: false,
+          active_strategy_id: "relative_momentum",
+          allowed_symbols_json: ["069500.KRX", "102110.KRX"],
+          execution_mode: "SCHEDULED_AUTO",
+          last_auto_propose_date: "2026-12-23",
+          last_auto_propose_outcome: "BLOCKED_KILL_SWITCH",
+          last_auto_propose_at: "2026-12-23T08:40:00Z",
+          last_auto_propose_notified_at: null,
+        },
+        intents: [
+          {
+            intent_id: "intent-1",
+            strategy_id: "relative_momentum",
+            signal_source: "RULE_ENGINE",
+            approval_mode: "MANUAL_OTP",
+            status: "APPROVED",
+          },
+        ],
+      }),
+    );
+
+    const state = await fetchVtsState();
+    expect(state.control?.active_strategy_id).toBe("relative_momentum");
+    expect(state.control?.allowed_symbols_json).toEqual(["069500.KRX", "102110.KRX"]);
+    expect(state.control?.execution_mode).toBe("SCHEDULED_AUTO");
+    expect(state.control?.last_auto_propose_date).toBe("2026-12-23");
+    expect(state.control?.last_auto_propose_outcome).toBe("BLOCKED_KILL_SWITCH");
+    expect(state.control?.last_auto_propose_at).toBe("2026-12-23T08:40:00Z");
+    expect(state.control?.last_auto_propose_notified_at).toBeNull();
+    expect(state.intents[0]?.approval_mode).toBe("MANUAL_OTP");
+    expect(state.intents[0]?.signal_source).toBe("RULE_ENGINE");
+
+    fetchMock.mockResolvedValueOnce(jsonResponse({ control: { kill_switch: false } }));
+    const defaults = await fetchVtsState();
+    expect(defaults.control?.allowed_symbols_json).toEqual([]);
+    expect(defaults.control?.execution_mode).toBe("MANUAL_OTP");
   });
 
   it("parses the Stock V2 list payload with latest_snapshot and rows_json", async () => {
@@ -567,5 +649,181 @@ describe("zod response contracts", () => {
     expect(ops.backup_status).toBe("SUCCEEDED");
     expect(ops.collector_runs[0]?.ksd_halt_code).toBe("KSD_PAGE_LIMIT");
     expect(ops.audit_events[0]?.action).toBe("LOGIN_OK");
+  });
+
+  it("posts Pack A strategy comparison with CSRF and keeps null metrics distinct", async () => {
+    setCsrfToken("csrf-compare-token");
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        common_start_date: "2018-09-12",
+        common_end_date: "2026-12-24",
+        benchmark_instrument: "153130.KRX",
+        profile_id: "isa_15bp_buf200",
+        initial_capital_krw: 10_000_000,
+        skipped_strategies: [
+          { strategy_id: "baa_g4_top2_kr", reason: "MISSING_CURATED_BARS" },
+        ],
+        rows: [
+          {
+            strategy_id: "vaa_g4_top2_kr",
+            strategy_family: "GLOBAL_DAA_ETF",
+            status: "SHADOW",
+            max_active_positions: 2,
+            max_single_weight_ppm: 495_000,
+            full_period: {
+              cagr: 0.12,
+              sharpe: 1.1,
+              excess_sharpe: null,
+              max_drawdown: 0.08,
+              calmar: null,
+              turnover: 0.5,
+              total_costs: 12_000,
+              total_tax_paid: 23_000,
+              mean_lot_quantization_l1_drag: 0.02,
+              max_lot_quantization_l1_drag: 0.04,
+              halted_sell_rebalance_count: 0,
+              unfilled_buy_order_count: 0,
+              accounting_conservation_error: 0.0000001,
+            },
+            seed_1m: {
+              mean_lot_quantization_l1_drag: 0.03,
+              max_lot_quantization_l1_drag: 0.07,
+              lot_drag_warning: true,
+              cap_500k_compatible: false,
+              cap_750k_compatible: true,
+            },
+            walk_forward: {
+              total_folds: 2,
+              positive_excess_sharpe_folds: 1,
+              median_fold_cagr: null,
+              worst_fold_mdd: 0.11,
+              folds: [
+                {
+                  fold_index: 0,
+                  test_start_date: "2022-10-03",
+                  test_end_date: "2023-09-27",
+                  cagr: 0.05,
+                  excess_sharpe: null,
+                  max_drawdown: 0.11,
+                  turnover: 0.4,
+                  total_tax_paid: 5_000,
+                  mean_lot_quantization_l1_drag: 0.02,
+                },
+              ],
+            },
+          },
+          {
+            strategy_id: "vol_target_global_kr",
+            strategy_family: "GLOBAL_DAA_ETF",
+            status: "VTS_ELIGIBLE",
+            max_active_positions: 3,
+            max_single_weight_ppm: 450_000,
+            full_period: {
+              cagr: 0.1,
+              sharpe: 0.9,
+              excess_sharpe: 0.5,
+              max_drawdown: 0.09,
+              calmar: 1.2,
+              turnover: 0.6,
+              total_costs: 11_000,
+              total_tax_paid: 21_000,
+              mean_lot_quantization_l1_drag: 0.01,
+              max_lot_quantization_l1_drag: 0.03,
+              halted_sell_rebalance_count: 0,
+              unfilled_buy_order_count: 0,
+              accounting_conservation_error: 0,
+            },
+            seed_1m: {
+              mean_lot_quantization_l1_drag: 0.02,
+              max_lot_quantization_l1_drag: 0.04,
+              lot_drag_warning: false,
+              cap_500k_compatible: true,
+              cap_750k_compatible: true,
+            },
+            walk_forward: null,
+          },
+        ],
+      }),
+    );
+
+    const response = await compareStrategies({
+      strategy_ids: ["vaa_g4_top2_kr", "vol_target_global_kr"],
+      profile_id: "isa_15bp_buf200",
+      initial_capital_krw: 10_000_000,
+      include_walk_forward: true,
+    });
+
+    const { url, init } = lastCall();
+    expect(url).toBe("/api/v1/strategies/compare");
+    expect(init?.method).toBe("POST");
+    expect(init?.credentials).toBe("include");
+    expect(new Headers(init?.headers).get("X-CSRF-Token")).toBe(
+      "csrf-compare-token",
+    );
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      strategy_ids: ["vaa_g4_top2_kr", "vol_target_global_kr"],
+      profile_id: "isa_15bp_buf200",
+      initial_capital_krw: 10_000_000,
+      include_walk_forward: true,
+    });
+    expect(response.skipped_strategies).toEqual([
+      { strategy_id: "baa_g4_top2_kr", reason: "MISSING_CURATED_BARS" },
+    ]);
+    expect(response.rows).toHaveLength(2);
+    expect(response.rows[0]?.full_period.excess_sharpe).toBeNull();
+    expect(response.rows[0]?.full_period.calmar).toBeNull();
+    expect(response.rows[0]?.walk_forward?.median_fold_cagr).toBeNull();
+    expect(response.rows[0]?.walk_forward?.folds[0]?.excess_sharpe).toBeNull();
+    expect(response.rows[0]?.seed_1m.lot_drag_warning).toBe(true);
+    expect(response.rows[0]?.full_period.max_drawdown).toBe(0.08);
+    expect(response.rows[0]?.walk_forward?.worst_fold_mdd).toBe(0.11);
+    expect(response.rows[0]?.walk_forward?.folds[0]?.max_drawdown).toBe(0.11);
+    expect(response.rows[1]?.full_period.max_drawdown).toBe(0.09);
+    expect(response.rows[1]?.walk_forward).toBeNull();
+    expect(response.rows[1]?.status).toBe("VTS_ELIGIBLE");
+  });
+
+  it("accepts Pack A registered strategy ids for recommendations and simulations", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        as_of: "2026-12-24",
+        targets_json: [],
+        cash_weight_ppm: 1_000_000,
+        portfolio_reasons: [],
+        available_dates: [],
+      }),
+    );
+    await fetchRecommendation("vaa_g4_top2_kr");
+    expect(lastCall().url).toBe(
+      "/api/v1/etf11/recommendations?strategy=vaa_g4_top2_kr",
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        metrics: {
+          cagr: 0.1,
+          sharpe: 0.9,
+          max_drawdown: 0.05,
+          ending_nav: 11_000_000,
+          total_costs: 1_000,
+          total_tax_paid: 2_000,
+          mean_lot_quantization_l1_drag: 0.01,
+        },
+        daily_nav: [],
+        rebalances: [],
+      }),
+    );
+    await runSimulation({
+      strategy_id: "vol_target_global_kr",
+      profile_id: "kr_individual_buf200",
+      initial_capital_krw: 1_000_000,
+      monthly_inflow_krw: 0,
+    });
+    const { url, init } = lastCall();
+    expect(url).toBe("/api/v1/etf11/simulations");
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      strategy_id: "vol_target_global_kr",
+      profile_id: "kr_individual_buf200",
+    });
   });
 });

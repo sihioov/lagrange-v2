@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use crate::domain::*;
 use crate::ledger::*;
+use crate::registry::TaxClass;
 
 pub const ORDER_SHEET_SCHEMA: &str = "lagrange-alpha-live-order-sheet-v1";
 pub const RECONCILIATION_SCHEMA: &str = "lagrange-alpha-live-reconcile-v1";
@@ -252,6 +253,45 @@ pub fn plan_live_journal(
     cost_bps: u16,
     limit_buffer_bps: u16,
 ) -> Result<OrderSheet, ExecutionError> {
+    plan_live_journal_internal(
+        signal,
+        account,
+        tax_mode,
+        None,
+        cost_bps,
+        limit_buffer_bps,
+        true,
+    )
+}
+
+pub fn plan_live_journal_with_tax(
+    signal: &SignalV2Input,
+    account: &ManualAccountState,
+    tax_mode: TaxMode,
+    tax_classes: &BTreeMap<InstrumentId, TaxClass>,
+    cost_bps: u16,
+    limit_buffer_bps: u16,
+) -> Result<OrderSheet, ExecutionError> {
+    plan_live_journal_internal(
+        signal,
+        account,
+        tax_mode,
+        Some(tax_classes),
+        cost_bps,
+        limit_buffer_bps,
+        false,
+    )
+}
+
+fn plan_live_journal_internal(
+    signal: &SignalV2Input,
+    account: &ManualAccountState,
+    tax_mode: TaxMode,
+    tax_classes: Option<&BTreeMap<InstrumentId, TaxClass>>,
+    cost_bps: u16,
+    limit_buffer_bps: u16,
+    etf11_mode: bool,
+) -> Result<OrderSheet, ExecutionError> {
     if limit_buffer_bps >= 10_000 {
         return Err(ExecutionError::InvalidInput(
             "limit_buffer_bps must be between 0 and 9999".to_owned(),
@@ -263,12 +303,11 @@ pub fn plan_live_journal(
         ));
     }
 
-    let instruments = etf11_instruments();
     let mut closes_i64: BTreeMap<InstrumentId, i64> = BTreeMap::new();
     let mut closes_fp: BTreeMap<InstrumentId, FixedPoint> = BTreeMap::new();
     let mut weights: BTreeMap<InstrumentId, u32> = BTreeMap::new();
     for target in &signal.targets {
-        if !target.instrument_id.is_etf11() {
+        if etf11_mode && !target.instrument_id.is_etf11() {
             return Err(ExecutionError::InvalidInput(format!(
                 "unknown ETF11 symbol: {}",
                 target.instrument_id
@@ -299,22 +338,65 @@ pub fn plan_live_journal(
         );
         weights.insert(target.instrument_id.clone(), target.weight_ppm);
     }
-    let mut weight_sum: u64 = 0;
-    for instrument in &instruments {
-        if !closes_i64.contains_key(instrument) {
+    let instruments = if etf11_mode {
+        let etf11 = etf11_instruments();
+        let mut weight_sum: u64 = 0;
+        for instrument in &etf11 {
+            if !closes_i64.contains_key(instrument) {
+                return Err(ExecutionError::InvalidInput(format!(
+                    "signal is missing target for {}",
+                    instrument
+                )));
+            }
+            weight_sum += u64::from(*weights.get(instrument).unwrap_or(&0));
+        }
+        if weight_sum + u64::from(signal.cash_ppm) != 1_000_000 {
             return Err(ExecutionError::InvalidInput(format!(
-                "signal is missing target for {}",
-                instrument
+                "signal weights ({weight_sum}) + cash_ppm ({}) must equal 1000000",
+                signal.cash_ppm
             )));
         }
-        weight_sum += u64::from(*weights.get(instrument).unwrap_or(&0));
-    }
-    if weight_sum + u64::from(signal.cash_ppm) != 1_000_000 {
-        return Err(ExecutionError::InvalidInput(format!(
-            "signal weights ({weight_sum}) + cash_ppm ({}) must equal 1000000",
-            signal.cash_ppm
-        )));
-    }
+        etf11
+    } else {
+        let mut instrument_set: BTreeSet<InstrumentId> = closes_i64.keys().cloned().collect();
+        for (instrument, quantity) in &account.holdings {
+            if *quantity > 0 {
+                if !closes_i64.contains_key(instrument) {
+                    return Err(ExecutionError::InvalidInput(format!(
+                        "signal is missing target for {}",
+                        instrument
+                    )));
+                }
+                instrument_set.insert(instrument.clone());
+            }
+        }
+        let instruments: Vec<InstrumentId> = instrument_set.into_iter().collect();
+        let weight_sum: u64 = weights.values().map(|weight| u64::from(*weight)).sum();
+        if weight_sum + u64::from(signal.cash_ppm) != 1_000_000 {
+            return Err(ExecutionError::InvalidInput(format!(
+                "signal weights ({weight_sum}) + cash_ppm ({}) must equal 1000000",
+                signal.cash_ppm
+            )));
+        }
+        instruments
+    };
+
+    let resolve_tax_class = |instrument: &InstrumentId| -> TaxClass {
+        match tax_classes {
+            Some(classes) => classes
+                .get(instrument)
+                .copied()
+                .unwrap_or(TaxClass::TaxableNonEquityEtf),
+            None => {
+                let canonical = instrument.canonical();
+                if KR_TAX_EXEMPT_DOMESTIC_EQUITY_ETFS.contains(&canonical.as_str()) {
+                    TaxClass::ExemptDomesticEquityEtf
+                } else {
+                    TaxClass::TaxableNonEquityEtf
+                }
+            }
+        }
+    };
 
     let mut holdings: BTreeMap<InstrumentId, u64> = BTreeMap::new();
     for instrument in &instruments {
@@ -374,10 +456,11 @@ pub fn plan_live_journal(
         let sell_limit = FixedPoint::from_int(snap_krx_limit_price(raw_limit, OrderSide::Sell)?);
         let notional = fp_mul(fp_u64(quantity)?, sell_limit)?;
         let fee = fp_mul(notional, rate)?;
+        let tax_class = resolve_tax_class(instrument);
         let average_cost = match account.avg_cost_krw.get(instrument) {
             Some(value) => *value,
             None => {
-                if tax_mode == TaxMode::KrIndividual && instrument.is_kr_taxable_non_equity_etf() {
+                if tax_mode == TaxMode::KrIndividual && tax_class == TaxClass::TaxableNonEquityEtf {
                     warnings.push(format!(
                         "avg_cost_krw missing for taxable sell {}; assuming zero cost basis",
                         instrument.canonical()
@@ -386,8 +469,14 @@ pub fn plan_live_journal(
                 FixedPoint::ZERO
             }
         };
-        let tax =
-            sell_realized_gain_tax(instrument, notional, quantity, average_cost, fee, tax_mode)?;
+        let tax = sell_realized_gain_tax_with_class(
+            tax_class,
+            notional,
+            quantity,
+            average_cost,
+            fee,
+            tax_mode,
+        )?;
         let proceeds = fp_sub(fp_sub(notional, fee)?, tax)?;
         sell_notional = fp_add(sell_notional, notional)?;
         sell_fee = fp_add(sell_fee, fee)?;
@@ -1016,6 +1105,12 @@ pub enum VtsPriceMode {
     BufferLimit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SafetyLimitsPolicy {
+    Vts,
+    LiveStrict,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtsSafetyLimits {
     pub kill_switch: bool,
@@ -1052,6 +1147,8 @@ impl VtsSafetyLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VtsBlockReason {
     KillSwitchActive,
+    MandatoryCapMissing,
+    AllowedSymbolsEmpty,
     UnknownHoldingSymbol,
     NetAssetUnavailable,
     AccountNavCapExceeded,
@@ -1063,12 +1160,16 @@ pub enum VtsBlockReason {
     DailyOrderCountCapExceeded,
     InvalidPrice,
     InvalidSignal,
+    StrategyMismatch,
+    ExecutionModeMismatch,
 }
 
 impl VtsBlockReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::KillSwitchActive => "kill_switch_active",
+            Self::MandatoryCapMissing => "mandatory_cap_missing",
+            Self::AllowedSymbolsEmpty => "allowed_symbols_empty",
             Self::UnknownHoldingSymbol => "unknown_holding_symbol",
             Self::NetAssetUnavailable => "net_asset_unavailable",
             Self::AccountNavCapExceeded => "account_nav_cap_exceeded",
@@ -1080,6 +1181,8 @@ impl VtsBlockReason {
             Self::DailyOrderCountCapExceeded => "daily_order_count_cap_exceeded",
             Self::InvalidPrice => "invalid_price",
             Self::InvalidSignal => "invalid_signal",
+            Self::StrategyMismatch => "strategy_mismatch",
+            Self::ExecutionModeMismatch => "execution_mode_mismatch",
         }
     }
 }
@@ -1179,20 +1282,82 @@ pub fn plan_vts_rebalance(
     limit_buffer_bps: u16,
     existing_daily_orders: usize,
 ) -> Result<VtsRebalancePlan, VtsBlockReason> {
+    let allowed_symbols: BTreeSet<InstrumentId> = etf11_instruments().into_iter().collect();
+    plan_rebalance_with_required(
+        signal,
+        balance,
+        &allowed_symbols,
+        limits,
+        SafetyLimitsPolicy::Vts,
+        price_mode,
+        limit_buffer_bps,
+        existing_daily_orders,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_rebalance(
+    signal: &SignalV2Input,
+    balance: &VtsBalanceState,
+    allowed_symbols: &BTreeSet<InstrumentId>,
+    limits: &VtsSafetyLimits,
+    policy: SafetyLimitsPolicy,
+    price_mode: VtsPriceMode,
+    limit_buffer_bps: u16,
+    existing_daily_orders: usize,
+) -> Result<VtsRebalancePlan, VtsBlockReason> {
+    plan_rebalance_with_required(
+        signal,
+        balance,
+        allowed_symbols,
+        limits,
+        policy,
+        price_mode,
+        limit_buffer_bps,
+        existing_daily_orders,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_rebalance_with_required(
+    signal: &SignalV2Input,
+    balance: &VtsBalanceState,
+    allowed_symbols: &BTreeSet<InstrumentId>,
+    limits: &VtsSafetyLimits,
+    policy: SafetyLimitsPolicy,
+    price_mode: VtsPriceMode,
+    limit_buffer_bps: u16,
+    existing_daily_orders: usize,
+    require_all_allowed_targets: bool,
+) -> Result<VtsRebalancePlan, VtsBlockReason> {
     if limits.kill_switch {
         return Err(VtsBlockReason::KillSwitchActive);
     }
+    if policy == SafetyLimitsPolicy::LiveStrict
+        && (limits.max_account_nav_krw.is_none()
+            || limits.max_single_order_krw.is_none()
+            || limits.max_daily_turnover_bps.is_none()
+            || limits.max_daily_orders.is_none()
+            || limits.max_reference_gap_bps.is_none())
+    {
+        return Err(VtsBlockReason::MandatoryCapMissing);
+    }
+    if allowed_symbols.is_empty() {
+        return Err(VtsBlockReason::AllowedSymbolsEmpty);
+    }
 
     let mut current_quantities: BTreeMap<InstrumentId, u64> = BTreeMap::new();
-    for instrument in etf11_instruments() {
-        current_quantities.insert(instrument, 0);
+    for instrument in allowed_symbols {
+        current_quantities.insert(instrument.clone(), 0);
     }
     let mut holdings_by_symbol: BTreeMap<InstrumentId, VtsHoldingState> = BTreeMap::new();
     for holding in &balance.holdings {
-        if holding.quantity > 0 && !holding.instrument_id.is_etf11() {
+        if holding.quantity > 0 && !allowed_symbols.contains(&holding.instrument_id) {
             return Err(VtsBlockReason::UnknownHoldingSymbol);
         }
-        if holding.instrument_id.is_etf11() {
+        if allowed_symbols.contains(&holding.instrument_id) {
             current_quantities.insert(holding.instrument_id.clone(), holding.quantity);
             holdings_by_symbol.insert(holding.instrument_id.clone(), holding.clone());
         }
@@ -1222,10 +1387,13 @@ pub fn plan_vts_rebalance(
     if price_mode == VtsPriceMode::BufferLimit && limit_buffer_bps > 500 {
         return Err(VtsBlockReason::InvalidPrice);
     }
+    if signal.targets.is_empty() {
+        return Err(VtsBlockReason::InvalidSignal);
+    }
     let mut seen_targets: BTreeSet<InstrumentId> = BTreeSet::new();
     let mut weight_sum: u64 = 0;
     for target in &signal.targets {
-        if !target.instrument_id.is_etf11() {
+        if !allowed_symbols.contains(&target.instrument_id) {
             return Err(VtsBlockReason::InvalidSignal);
         }
         if !seen_targets.insert(target.instrument_id.clone()) {
@@ -1239,8 +1407,13 @@ pub fn plan_vts_rebalance(
         }
         weight_sum += u64::from(target.weight_ppm);
     }
-    if seen_targets.len() != KR_ETF_CORE_INSTRUMENTS.len() {
+    if require_all_allowed_targets && seen_targets.len() != allowed_symbols.len() {
         return Err(VtsBlockReason::InvalidSignal);
+    }
+    for holding in &balance.holdings {
+        if holding.quantity > 0 && !seen_targets.contains(&holding.instrument_id) {
+            return Err(VtsBlockReason::InvalidSignal);
+        }
     }
     if weight_sum + u64::from(signal.cash_ppm) != 1_000_000 {
         return Err(VtsBlockReason::InvalidSignal);
@@ -1981,5 +2154,257 @@ mod tests {
         assert_eq!(buffer_plan.legs.len(), 1);
         assert_eq!(buffer_plan.legs[0].limit_price_krw, 10_200);
         assert_eq!(buffer_plan.legs[0].planned_quantity, 980);
+    }
+
+    fn custom_signal(entries: &[(&str, u32, i64)], cash_ppm: u32) -> SignalV2Input {
+        let targets = entries
+            .iter()
+            .map(|(canonical, weight_ppm, close_krw)| SignalTargetInput {
+                instrument_id: InstrumentId::parse(canonical).unwrap(),
+                weight_ppm: *weight_ppm,
+                close_krw: *close_krw,
+            })
+            .collect();
+        SignalV2Input {
+            strategy_config_id: "cfg".to_owned(),
+            published_run_id: "run".to_owned(),
+            strategy_id: "global_daa".to_owned(),
+            strategy_version: "1.0.0".to_owned(),
+            target_snapshot_sha256: "sha256:00".to_owned(),
+            recommendation_as_of: TradingDate::parse("2026-01-01").unwrap(),
+            execution_date: TradingDate::parse("2026-01-02").unwrap(),
+            observed_at: UtcTimestamp::parse_rfc3339("2026-01-02T00:00:00Z").unwrap(),
+            cash_ppm,
+            targets,
+        }
+    }
+
+    fn custom_allowed(canonicals: &[&str]) -> BTreeSet<InstrumentId> {
+        canonicals
+            .iter()
+            .map(|canonical| InstrumentId::parse(canonical).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn plan_rebalance_works_with_custom_non_etf11_universe() {
+        let allowed = custom_allowed(&["005930.KRX", "360750.KRX"]);
+        let signal = custom_signal(
+            &[
+                ("005930.KRX", 500_000, 10_000),
+                ("360750.KRX", 500_000, 10_000),
+            ],
+            0,
+        );
+        let balance = vts_balance(10_000_000, Vec::new());
+        let plan = plan_rebalance(
+            &signal,
+            &balance,
+            &allowed,
+            &VtsSafetyLimits::default(),
+            SafetyLimitsPolicy::Vts,
+            VtsPriceMode::PriorClose,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan.state, VtsRebalanceState::Planned);
+        assert_eq!(plan.legs.len(), 2);
+        assert!(plan.legs.iter().all(|leg| leg.side == OrderSide::Buy));
+        let symbols: BTreeSet<&str> = plan.legs.iter().map(|leg| leg.symbol.as_str()).collect();
+        assert_eq!(symbols, BTreeSet::from(["005930", "360750"]));
+        assert!(
+            plan.legs
+                .iter()
+                .all(|leg| leg.planned_quantity == 500 && leg.notional_krw == 5_000_000)
+        );
+    }
+
+    #[test]
+    fn plan_rebalance_rejects_unknown_holdings_outside_allowed_symbols() {
+        let allowed = custom_allowed(&["005930.KRX"]);
+        let signal = custom_signal(&[("005930.KRX", 1_000_000, 10_000)], 0);
+        let balance = vts_balance(
+            10_000_000,
+            vec![VtsHoldingState {
+                instrument_id: instrument("360750"),
+                quantity: 10,
+                orderable_quantity: 10,
+                reference_price_krw: Some(10_000),
+            }],
+        );
+        assert_eq!(
+            plan_rebalance(
+                &signal,
+                &balance,
+                &allowed,
+                &VtsSafetyLimits::default(),
+                SafetyLimitsPolicy::Vts,
+                VtsPriceMode::PriorClose,
+                0,
+                0,
+            ),
+            Err(VtsBlockReason::UnknownHoldingSymbol)
+        );
+        assert_eq!(
+            plan_rebalance(
+                &signal,
+                &vts_balance(10_000_000, Vec::new()),
+                &BTreeSet::new(),
+                &VtsSafetyLimits::default(),
+                SafetyLimitsPolicy::Vts,
+                VtsPriceMode::PriorClose,
+                0,
+                0,
+            ),
+            Err(VtsBlockReason::AllowedSymbolsEmpty)
+        );
+    }
+
+    #[test]
+    fn plan_rebalance_handles_cross_universe_handoff_sell_leg() {
+        let allowed = custom_allowed(&["005930.KRX", "360750.KRX"]);
+        let signal = custom_signal(
+            &[("360750.KRX", 0, 10_000), ("005930.KRX", 1_000_000, 10_000)],
+            0,
+        );
+        let balance = vts_balance(
+            10_000_000,
+            vec![VtsHoldingState {
+                instrument_id: instrument("360750"),
+                quantity: 100,
+                orderable_quantity: 100,
+                reference_price_krw: Some(10_000),
+            }],
+        );
+        let plan = plan_rebalance(
+            &signal,
+            &balance,
+            &allowed,
+            &VtsSafetyLimits::default(),
+            SafetyLimitsPolicy::Vts,
+            VtsPriceMode::PriorClose,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan.state, VtsRebalanceState::Planned);
+        assert_eq!(plan.legs.len(), 2);
+        assert_eq!(plan.legs[0].side, OrderSide::Sell);
+        assert_eq!(plan.legs[0].symbol, "360750");
+        assert_eq!(plan.legs[0].planned_quantity, 100);
+        assert_eq!(plan.legs[0].notional_krw, 1_000_000);
+        assert_eq!(plan.legs[1].side, OrderSide::Buy);
+        assert_eq!(plan.legs[1].symbol, "005930");
+        assert_eq!(plan.legs[1].planned_quantity, 1_000);
+    }
+
+    #[test]
+    fn plan_rebalance_rejects_missing_held_symbol_in_targets() {
+        let allowed = custom_allowed(&["005930.KRX", "360750.KRX"]);
+        let signal = custom_signal(&[("005930.KRX", 1_000_000, 10_000)], 0);
+        let balance = vts_balance(
+            10_000_000,
+            vec![VtsHoldingState {
+                instrument_id: instrument("360750"),
+                quantity: 100,
+                orderable_quantity: 100,
+                reference_price_krw: Some(10_000),
+            }],
+        );
+        assert_eq!(
+            plan_rebalance(
+                &signal,
+                &balance,
+                &allowed,
+                &VtsSafetyLimits::default(),
+                SafetyLimitsPolicy::Vts,
+                VtsPriceMode::PriorClose,
+                0,
+                0,
+            ),
+            Err(VtsBlockReason::InvalidSignal)
+        );
+    }
+
+    #[test]
+    fn plan_rebalance_live_strict_requires_all_five_caps() {
+        let allowed = custom_allowed(&["005930.KRX"]);
+        let signal = custom_signal(&[("005930.KRX", 1_000_000, 10_000)], 0);
+        let balance = vts_balance(10_000_000, Vec::new());
+        let full_limits = VtsSafetyLimits {
+            kill_switch: false,
+            min_dispersed_nav_krw: 5_000_000,
+            max_concentrated_positions: 3,
+            max_account_nav_krw: Some(20_000_000),
+            max_single_order_krw: Some(10_000_000),
+            max_daily_turnover_bps: Some(20_000),
+            max_daily_orders: Some(10),
+            max_reference_gap_bps: Some(300),
+        };
+        let plan = plan_rebalance(
+            &signal,
+            &balance,
+            &allowed,
+            &full_limits,
+            SafetyLimitsPolicy::LiveStrict,
+            VtsPriceMode::PriorClose,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan.state, VtsRebalanceState::Planned);
+        assert_eq!(plan.legs.len(), 1);
+
+        for index in 0..5 {
+            let mut missing = full_limits.clone();
+            match index {
+                0 => missing.max_account_nav_krw = None,
+                1 => missing.max_single_order_krw = None,
+                2 => missing.max_daily_turnover_bps = None,
+                3 => missing.max_daily_orders = None,
+                4 => missing.max_reference_gap_bps = None,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                plan_rebalance(
+                    &signal,
+                    &balance,
+                    &allowed,
+                    &missing,
+                    SafetyLimitsPolicy::LiveStrict,
+                    VtsPriceMode::PriorClose,
+                    0,
+                    0,
+                ),
+                Err(VtsBlockReason::MandatoryCapMissing),
+                "cap index {index} missing must block LiveStrict"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_live_journal_with_tax_supports_custom_symbols() {
+        let signal = custom_signal(&[("005930.KRX", 1_000_000, 10_000)], 0);
+        let account = ManualAccountState {
+            cash_krw: fixed(1_000_000),
+            holdings: BTreeMap::new(),
+            avg_cost_krw: BTreeMap::new(),
+        };
+        let tax_classes =
+            BTreeMap::from([(instrument("005930"), TaxClass::ExemptDomesticEquityEtf)]);
+        let sheet = plan_live_journal_with_tax(
+            &signal,
+            &account,
+            TaxMode::KrIndividual,
+            &tax_classes,
+            15,
+            200,
+        )
+        .unwrap();
+        assert_eq!(sheet.orders.len(), 1);
+        assert_eq!(sheet.orders[0].instrument_id, instrument("005930"));
+        assert_eq!(sheet.orders[0].side, OrderSide::Buy);
+        assert_eq!(sheet.orders[0].reference_close_krw, 10_000);
     }
 }

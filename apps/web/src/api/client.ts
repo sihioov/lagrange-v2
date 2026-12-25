@@ -22,7 +22,9 @@ import {
   stockMutationResponseSchema,
   stockRegisterRequestSchema,
   stocksResponseSchema,
-  strategyIdSchema,
+  strategiesResponseSchema,
+  strategyCompareRequestSchema,
+  strategyCompareResponseSchema,
   vtsCancelResponseSchema,
   vtsControlPatchSchema,
   vtsControlResponseSchema,
@@ -49,7 +51,9 @@ import {
   type StockMutationResponse,
   type StockRegisterRequest,
   type StocksResponse,
-  type StrategyId,
+  type StrategyCompareRequest,
+  type StrategyCompareResponse,
+  type StrategyDefinition,
   type VtsControlPatch,
   type VtsIntentResponse,
   type VtsPreview,
@@ -252,16 +256,23 @@ export async function logout(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// ETF11
+// Strategies and ETF11
 // ---------------------------------------------------------------------------
 
+export async function fetchStrategies(): Promise<StrategyDefinition[]> {
+  const response = await requestJson("/strategies", {
+    schema: strategiesResponseSchema,
+  });
+  return response.strategies;
+}
+
 export async function fetchRecommendation(
-  strategy: StrategyId,
+  strategy: string,
   asOf?: string,
 ): Promise<Etf11Recommendation> {
   return requestJson("/etf11/recommendations", {
     query: {
-      strategy: strategyIdSchema.parse(strategy),
+      strategy,
       as_of: asOf,
     },
     schema: etf11RecommendationResponseSchema,
@@ -275,6 +286,16 @@ export async function runSimulation(
     method: "POST",
     body: simulationRequestSchema.parse(request),
     schema: simulationResponseSchema,
+  });
+}
+
+export async function compareStrategies(
+  request: StrategyCompareRequest,
+): Promise<StrategyCompareResponse> {
+  return requestJson("/strategies/compare", {
+    method: "POST",
+    body: strategyCompareRequestSchema.parse(request),
+    schema: strategyCompareResponseSchema,
   });
 }
 
@@ -425,6 +446,9 @@ export type {
   SimulationResponse,
   StockBarsResponse,
   StocksResponse,
+  StrategyCompareRequest,
+  StrategyCompareResponse,
+  StrategyDefinition,
   VtsPreview,
   VtsState,
 };

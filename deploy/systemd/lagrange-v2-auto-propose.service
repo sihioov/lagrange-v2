@@ -1,0 +1,15 @@
+[Unit]
+Description=Lagrange v2 weekday pre-open auto-propose scheduler (08:40 KST)
+Documentation=file:///opt/lagrange-v2/docs/architecture/2026-12-23-rust-web-v2-architecture.md
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/lagrange-v2/deploy
+Environment=COMPOSE_PARALLEL_LIMIT=1
+# Serialize manual and timer runs. flock -n exits non-zero if another
+# auto-propose run is already in progress.
+ExecStart=/usr/bin/flock -n /run/lock/lagrange-v2-auto-propose.lock /usr/bin/docker compose --profile collector run --rm lagrange-collector auto-propose --target vts
+TimeoutStartSec=10min

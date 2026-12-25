@@ -4,6 +4,7 @@ import { ArrowClockwise, CheckCircle, Warning } from "@phosphor-icons/react";
 import {
   fetchJournal,
   fetchRecommendation,
+  fetchStrategies,
   planJournal,
   reconcileJournal,
 } from "../api/client";
@@ -12,7 +13,6 @@ import type {
   ManualFillInput,
   PlannedOrder,
   Reconciliation,
-  StrategyId,
 } from "../api/schemas";
 import {
   describeError,
@@ -25,7 +25,16 @@ import {
   LOT_DRAG_WARNING_THRESHOLD,
 } from "../format";
 import { useAsync } from "../hooks/useAsync";
-import { STRATEGIES, strategyLabel, t } from "../i18n";
+import {
+  FALLBACK_STRATEGY_OPTIONS,
+  type Locale,
+  type StrategyOptionLike,
+  groupStrategiesByFamily,
+  strategyFamilyLabel,
+  strategyLabel,
+  strategyStatusLabel,
+  t,
+} from "../i18n";
 import { useLocale } from "../state";
 import {
   Badge,
@@ -49,6 +58,24 @@ const UNIVERSE = [
   "195930.KRX",
   "229200.KRX",
 ] as const;
+
+const SYMBOL_DISPLAY_NAMES: Record<string, string> = {
+  "069500.KRX": "KODEX 200",
+  "102110.KRX": "TIGER 200",
+  "114260.KRX": "KODEX 국고채3년",
+  "132030.KRX": "KODEX 골드선물(H)",
+  "133690.KRX": "TIGER 미국나스닥100",
+  "143850.KRX": "TIGER 미국S&P500선물(H)",
+  "148070.KRX": "KOSEF 국고채10년",
+  "153130.KRX": "KODEX 단기채권",
+  "192090.KRX": "TIGER 차이나CSI300",
+  "195930.KRX": "TIGER 유로스탁스50(합성 H)",
+  "195980.KRX": "PLUS 신흥국MSCI(합성 H)",
+  "229200.KRX": "KODEX 코스닥150",
+  "261240.KRX": "KODEX 미국달러선물",
+  "304660.KRX": "KODEX 미국30년국채울트라선물(H)",
+  "305080.KRX": "TIGER 미국채10년선물",
+};
 
 interface HoldingInput {
   quantity: string;
@@ -98,11 +125,44 @@ function sortOrders(orders: readonly PlannedOrder[]): PlannedOrder[] {
   });
 }
 
+function JournalStrategyOptions({
+  options,
+  locale,
+}: {
+  options: readonly StrategyOptionLike[];
+  locale: Locale;
+}) {
+  const groups = groupStrategiesByFamily(options);
+  return (
+    <>
+      {groups.map(({ family, options: items }) => (
+        <optgroup key={family} label={strategyFamilyLabel(locale, family)}>
+          {items.map((item) => (
+            <option key={item.strategy_id} value={item.strategy_id}>
+              {strategyLabel(locale, item.strategy_id, item)}
+              {item.status
+                ? ` · ${strategyStatusLabel(locale, item.status)}`
+                : ""}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </>
+  );
+}
+
 export function LiveJournalPanel() {
   const { locale } = useLocale();
   const history = useAsync(() => fetchJournal(), []);
+  const strategies = useAsync(() => fetchStrategies(), []);
+  const strategyOptions =
+    strategies.data && strategies.data.length > 0
+      ? strategies.data
+      : FALLBACK_STRATEGY_OPTIONS;
 
-  const [strategy, setStrategy] = useState<StrategyId>("buy_and_hold");
+  const [strategy, setStrategy] = useState("buy_and_hold");
+  const selectedStrategyDefinition =
+    strategies.data?.find((item) => item.strategy_id === strategy) ?? null;
   const recommendation = useAsync(() => fetchRecommendation(strategy), [strategy]);
 
   const [publicationId, setPublicationId] = useState("");
@@ -122,11 +182,66 @@ export function LiveJournalPanel() {
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    const id = recommendation.data?.publication_id;
-    if (id) {
-      setPublicationId(id);
+    if (recommendation.loading || recommendation.error !== null) {
+      return;
     }
-  }, [recommendation.data]);
+    const data = recommendation.data;
+    if (!data || data.strategy_id !== strategy) {
+      return;
+    }
+    setPublicationId(data.publication_id ?? "");
+  }, [recommendation.data, recommendation.error, recommendation.loading, strategy]);
+
+  const holdingSymbols = useMemo(() => {
+    const seen = new Set<string>();
+    const symbols: string[] = [];
+    const add = (symbol: string) => {
+      if (!seen.has(symbol)) {
+        seen.add(symbol);
+        symbols.push(symbol);
+      }
+    };
+    if (selectedStrategyDefinition) {
+      for (const symbol of selectedStrategyDefinition.allowed_universe) {
+        add(symbol);
+      }
+    } else {
+      for (const symbol of UNIVERSE) {
+        add(symbol);
+      }
+    }
+    const targetNames = new Map<string, string>();
+    for (const target of recommendation.data?.targets ?? []) {
+      add(target.instrument_id);
+      if (target.display_name) {
+        targetNames.set(target.instrument_id, target.display_name);
+      }
+    }
+    for (const [symbol, row] of Object.entries(holdings)) {
+      if (row.quantity.trim() !== "" && Number(row.quantity) !== 0) {
+        add(symbol);
+      }
+    }
+    return symbols.map((symbol) => ({
+      symbol,
+      displayName:
+        targetNames.get(symbol) ?? SYMBOL_DISPLAY_NAMES[symbol] ?? null,
+    }));
+  }, [holdings, recommendation.data, selectedStrategyDefinition]);
+
+  const handleStrategyChange = (next: string) => {
+    if (next === strategy) {
+      return;
+    }
+    setStrategy(next);
+    setPublicationId("");
+    setEntry(null);
+    setReconciliation(null);
+    setFills({});
+    setPlanError(null);
+    setReconcileError(null);
+    setNotice(null);
+  };
 
   const applyEntry = (next: JournalEntry) => {
     setEntry(next);
@@ -191,7 +306,7 @@ export function LiveJournalPanel() {
       }
       const holdingMap: Record<string, number> = {};
       const avgCostMap: Record<string, number> = {};
-      for (const symbol of UNIVERSE) {
+      for (const symbol of holdingSymbols.map((item) => item.symbol)) {
         const row = holdings[symbol] ?? { quantity: "", avgCost: "" };
         const quantity = row.quantity.trim() === "" ? 0 : Number(row.quantity);
         if (!Number.isInteger(quantity) || quantity < 0) {
@@ -305,6 +420,13 @@ export function LiveJournalPanel() {
 
   return (
     <div className="stack-lg">
+      {strategies.error !== null && !strategies.loading && (
+        <ErrorNotice
+          message={describeError(locale, strategies.error)}
+          onRetry={strategies.reload}
+          retryLabel={t(locale, "common.retry")}
+        />
+      )}
       <Panel title={t(locale, "journal.planTitle")} subtitle={t(locale, "journal.planHint")}>
         <form className="stack" onSubmit={(event) => void handlePlanSubmit(event)}>
           <div className="form-grid">
@@ -314,18 +436,17 @@ export function LiveJournalPanel() {
                 className="select"
                 value={strategy}
                 onChange={(event) => {
-                  const next = STRATEGIES.find((item) => item === event.target.value);
+                  const next = event.target.value;
                   if (next) {
-                    setStrategy(next);
+                    handleStrategyChange(next);
                   }
                 }}
                 disabled={planLoading}
               >
-                {STRATEGIES.map((item) => (
-                  <option key={item} value={item}>
-                    {strategyLabel(locale, item)}
-                  </option>
-                ))}
+                <JournalStrategyOptions
+                  options={strategyOptions}
+                  locale={locale}
+                />
               </select>
             </label>
             <label className="field">
@@ -405,9 +526,16 @@ export function LiveJournalPanel() {
                   </tr>
                 </thead>
                 <tbody>
-                  {UNIVERSE.map((symbol) => (
+                  {holdingSymbols.map(({ symbol, displayName }) => (
                     <tr key={symbol}>
-                      <td className="mono">{symbol}</td>
+                      <td>
+                        <div className="symbol-cell">
+                          <span className="mono">{symbol}</span>
+                          {displayName && (
+                            <span className="muted small">{displayName}</span>
+                          )}
+                        </div>
+                      </td>
                       <td>
                         <input
                           className="input input-sm"
