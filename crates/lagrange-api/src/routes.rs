@@ -5543,9 +5543,14 @@ mod tests {
             "lagrange-api 11-strategy 8-year compare handler elapsed: {:.3}s",
             elapsed.as_secs_f64()
         );
+        let max_elapsed = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(30)
+        } else {
+            std::time::Duration::from_secs(5)
+        };
         assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "comparison handler took {elapsed:?}"
+            elapsed < max_elapsed,
+            "comparison handler took {elapsed:?} (limit {max_elapsed:?})"
         );
         assert_eq!(response.status(), StatusCode::OK);
         let value = response_json(response).await;

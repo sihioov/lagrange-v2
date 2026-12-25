@@ -1048,10 +1048,14 @@ mod tests {
             "compare_builtin_strategies(11 strategies, walk-forward) elapsed_ms={}",
             elapsed.as_millis()
         );
+        let max_elapsed = if cfg!(debug_assertions) {
+            StdDuration::from_secs(30)
+        } else {
+            StdDuration::from_secs(10)
+        };
         assert!(
-            elapsed < StdDuration::from_secs(10),
-            "comparison took {:?}",
-            elapsed
+            elapsed < max_elapsed,
+            "comparison took {elapsed:?} (limit {max_elapsed:?})"
         );
         assert!(report.skipped_strategies.is_empty());
         assert_eq!(report.rows.len(), 11);
