@@ -3826,7 +3826,7 @@ mod tests {
     fn fixture_price(symbol_index: usize, day_index: usize) -> i64 {
         let base = 5_000.0 + (symbol_index as f64) * 1_500.0;
         let wave = ((day_index as f64) / 90.0 + symbol_index as f64 * 0.7).sin();
-        let drift = if symbol_index % 5 == 0 {
+        let drift = if symbol_index.is_multiple_of(5) {
             -0.0001
         } else {
             0.00025
