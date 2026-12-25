@@ -200,6 +200,16 @@ pub fn calmar_ratio_from_magnitude(cagr: f64, max_drawdown_magnitude: f64) -> Op
     }
 }
 
+/// Annualizes cumulative period turnover (`(buy + sell) / avg_nav`) using the
+/// standard 252 trading-day year so multi-year comparisons report annual turnover.
+pub fn annualized_turnover(cumulative_turnover: f64, trading_days: usize) -> f64 {
+    if trading_days == 0 || !cumulative_turnover.is_finite() {
+        return 0.0;
+    }
+    let result = cumulative_turnover * (252.0 / trading_days as f64);
+    if result.is_finite() { result } else { 0.0 }
+}
+
 fn previous_common_session(
     panel: &StrategyPanel,
     universe: &[InstrumentId],
@@ -596,7 +606,7 @@ fn full_period_metrics(
         excess_sharpe,
         max_drawdown: metrics.max_drawdown,
         calmar,
-        turnover: metrics.turnover,
+        turnover: annualized_turnover(metrics.turnover, result_daily.len()),
         total_costs: metrics.total_costs.to_f64(),
         total_tax_paid: metrics.total_tax_paid.to_f64(),
         mean_lot_quantization_l1_drag: metrics.mean_lot_quantization_l1_drag,
@@ -940,6 +950,16 @@ mod tests {
         assert_eq!(calmar_ratio_from_magnitude(0.12, f64::INFINITY), None);
     }
 
+    #[test]
+    fn annualized_turnover_scales_cumulative_turnover_by_252_trading_days() {
+        assert_close(annualized_turnover(8.0, 2_016), 1.0);
+        assert_close(annualized_turnover(2.5, 252), 2.5);
+        assert_close(annualized_turnover(1.0, 126), 2.0);
+        assert_close(annualized_turnover(5.0, 0), 0.0);
+        assert_close(annualized_turnover(f64::NAN, 252), 0.0);
+        assert_close(annualized_turnover(f64::INFINITY, 252), 0.0);
+    }
+
     fn business_days(start: (i32, u32, u32), end: (i32, u32, u32)) -> Vec<TradingDate> {
         let mut current =
             NaiveDate::from_ymd_opt(start.0, start.1, start.2).expect("valid start date");
@@ -1122,6 +1142,29 @@ mod tests {
             .expect("baa top3 row");
         assert!(baa_top3.seed_1m.cap_500k_compatible);
         assert!(baa_top3.seed_1m.cap_750k_compatible);
+        let common_sessions = panel
+            .bars
+            .get(&InstrumentId::parse(RISK_FREE_BENCHMARK_SYMBOL).unwrap())
+            .unwrap()
+            .iter()
+            .map(|entry| entry.trading_date)
+            .filter(|day| *day >= report.common_start_date && *day <= report.common_end_date)
+            .collect::<Vec<_>>();
+        let direct_baa = simulate_builtin_strategy(
+            "baa_g4_top3_kr",
+            &panel,
+            &common_sessions,
+            &BTreeSet::new(),
+            &profile,
+            &tax_classes,
+        )
+        .expect("direct baa simulation succeeds");
+        assert!(direct_baa.metrics.turnover > 0.0);
+        assert_close(
+            baa_top3.full_period.turnover,
+            annualized_turnover(direct_baa.metrics.turnover, direct_baa.daily.len()),
+        );
+        assert!(baa_top3.full_period.turnover < direct_baa.metrics.turnover);
         let vaa_single = report
             .rows
             .iter()
