@@ -1,6 +1,8 @@
 # Lagrange v2 전략 플러그인 플랫폼 및 자동매매 스펙
 
-작성일 2026-12-23, 2차 개정 2026-12-24 (`origin/main` `3d83ec7` 기준). 이 문서는 `lagrange-v2`를 하드코딩된 ETF11 6개 전략 실행기에서 2계층 전략 플러그인 플랫폼으로 확장하는 기준 스펙과 단계별 작업계획서다.
+작성일 2026-12-23, 2차 개정 2026-12-24 (`origin/main` `3d83ec7` 기준), 2026-12-26 진행 현황 반영 (`origin/main` `bc2e558`). 이 문서는 `lagrange-v2`를 하드코딩된 ETF11 6개 전략 실행기에서 2계층 전략 플러그인 플랫폼으로 확장하는 기준 스펙과 단계별 작업계획서다.
+
+다중 모델 병행 검증, `SHADOW` 전진 추적, 유효 모델 비중 점진 확대(모델 믹스) 및 `lagrange-alpha` 연구소 도구 로드맵은 후속 문서 [2026-12-26-multi-model-validation-and-allocation-roadmap.md](2026-12-26-multi-model-validation-and-allocation-roadmap.md)에 정의한다.
 
 실계좌 주문 코드(`kis-live-executor`)는 Phase 0의 한투 중개형 ISA API 확인, Owner의 명시적 실거래 승인, [AGENTS.md](../../AGENTS.md) 개정 커밋 이후에만 작성한다.
 
@@ -321,14 +323,14 @@ pub struct StrategyDefinition {
 
 - [x] 10년 ETF11 `curated/bars` 복구 및 6개 전략 정상 발행 (`69f491a`).
 - [x] KRX 정규장 대기 가드 (`4e1914b`) 및 `VTTC8908R` 지정가 매수가능·말미 현금 맞춤 (`1ce6efb`, PR #7).
-- [ ] **2026-12-28(월) VTS 1회 완주 최종 확인.** 12/24 미매수 `102110` 매수 및 `COMPLETED`, 잔고 대사 일치 확인.
-- [ ] **한투 중개형 ISA API 실확인.** KIS Developers 실전 앱키 발급 및 `TTTC8434R`, `TTTC8908R`, `TTTC0012U`, `TTTC0011U` 주문 가능 여부 확인.
-- [ ] **Discord 또는 Slack 웹훅 URL 준비.** `/etc/lagrange-v2/secrets/` 배치 준비.
+- [ ] **2026-12-28(월) VTS 1회 완주 최종 확인.** 12/24 미매수 `102110` 매수 의도(`1f06af2c-9464-4c2f-8418-9787504b1c67`, `APPROVED`) 예약 완료. 12/28 `09:00 KST` 이후 `COMPLETED` 및 잔고 대사 일치 확인 대기.
+- [x] **한투 중개형 ISA API 실확인.** 중개형 ISA 연동 전용 실전 앱키 발급 및 `TTTC8434R`·`TTTC8908R` 정상 응답 확인, `/etc/lagrange-v2/secrets/kis_live_*` (`0600`) 배치 완료 (2026-12-25).
+- [x] **Discord 또는 Slack 웹훅 URL 준비.** Discord 비식별 웹훅 테스트 성공 및 `/etc/lagrange-v2/secrets/live_webhook_url` (`0600`) 배치 완료 (2026-12-25).
 - [ ] **Owner 실거래 코드 작성 승인 및 `AGENTS.md` 개정.** Phase 3 착수 전 선행 커밋으로 반영.
 
 Phase 1과 Phase 2(모의계좌 플랫폼·신규 전략 팩)는 실거래 코드를 작성하지 않으므로 ISA 확인 전에도 즉시 착수할 수 있다.
 
-### Phase 1. 모의계좌 기준 전략 플러그인 플랫폼 및 자동 스케줄러 구현
+### Phase 1. 모의계좌 기준 전략 플러그인 플랫폼 및 자동 스케줄러 구현 (완료, PR #8 `c7d7b34`)
 
 Phase 1은 **전략 등록소(`RUST_BUILTIN` 및 `EXTERNAL_SIGNAL` CLI) + 계좌 활성 전략 바인딩 및 독립 종목 화이트리스트 + 자동 수집·`auto-propose` 스케줄러 + VTS 검증**에만 집중한다. 전진 검증(Walk-Forward) 리포트와 웹 비교 UI는 Phase 2로 넘겨 Phase 1 범위를 간결하게 유지한다.
 
@@ -339,9 +341,9 @@ Phase 1은 **전략 등록소(`RUST_BUILTIN` 및 `EXTERNAL_SIGNAL` CLI) + 계좌
 | `PR-1C` | `PR-1B` | `crates/lagrange-collector`, `crates/kis-vts-executor`, `deploy/systemd/` | `catch-up`이 등록소 활성 `RUST_BUILTIN` 전략 합집합 종목을 수집·발행하도록 일반화. `EXTERNAL_SIGNAL`용 `publish-signal --file` CLI와 `auto-propose --target vts`(7개 게이트, 웹훅 시크릿 미마운트) 및 `lagrange-v2-auto-propose.timer`(`08:40 KST`) 추가. `kis-vts-executor`가 `vts_control.allowed_symbols_json`으로 독립 화이트리스트 검증 및 선택적 웹훅(`AUTO_PROPOSE_BLOCKED` 틱 감지 포함) 발송하도록 갱신 | Mock KIS·Mock VTS 테스트로 휴장일 스킵·구 발행일 차단·킬스위치 차단·화이트리스트 외 종목 거부·`publish-signal` 검증·웹훅 비식별 및 `AUTO_PROPOSE_BLOCKED` 중복 방지 검증, `cargo tree` 격리 통과 |
 | `PR-1D` | `PR-1C` | `crates/lagrange-api`, `apps/web` | `/api/v1/strategies` 목록·상세 조회 및 `/api/v1/vts/control`에 TOTP Step-up 기반 `active_strategy_id`·`allowed_symbols`·`execution_mode` 변경 추가. 웹 VTS 패널에 활성 전략 바인딩, 화이트리스트 표시, `MANUAL_OTP`·`SCHEDULED_AUTO` 토글과 최근 `auto-propose` 결과 표시 추가 | API 라우터 테스트, `npm run test` 및 `npm run build` 통과, 브라우저에서 VTS 활성 전략 바인딩 및 `auto-propose` 상태 표시 확인 |
 
-### Phase 2. 첫 번째 새 전략 팩 추가, 최초 5~10년 백필 및 전진 검증 비교 (선택 C 확정)
+### Phase 2. 첫 번째 새 전략 팩 추가, 최초 5~10년 백필 및 전진 검증 비교 (팩 A 완료, PR #8 `c7d7b34` 및 PR #9 `bc2e558`)
 
-상세 종목 선정, 수학 명세, `backfill-etf` CLI, 전진 검증·비교 API 및 PR 단위 체크리스트는 [2026-12-25-phase2-global-daa-pack-design.md](2026-12-25-phase2-global-daa-pack-design.md)에 정의한다.
+상세 종목 선정, 수학 명세, `backfill-etf` CLI, 전진 검증·비교 API 및 PR 단위 체크리스트는 [2026-12-25-phase2-global-daa-pack-design.md](2026-12-25-phase2-global-daa-pack-design.md)에 정의한다. 팩 A 5전략, 신규 글로벌 ETF 4종 8~11년 백필, 전략 비교 UI 및 연 회전율 표기 수정까지 완료되었다. 후속 다중 모델 검증, `SHADOW` 전진 추적, 모델 비중 점진 확대(전략 믹스) 및 `lagrange-alpha` 연구 도구 도입은 [2026-12-26-multi-model-validation-and-allocation-roadmap.md](2026-12-26-multi-model-validation-and-allocation-roadmap.md)에서 이어간다.
 
 - **1차 구현, 팩 A 글로벌 동적 자산배분 ETF 전략군 + 연구 비교 도구.**
 	1. **신규 등록 ETF 최초 5~10년 과거 일봉·KSD 일괄 백필 경로 추가.** 현재 `lagrange-collector catch-up`은 Curated Parquet 이력이 없는 신규 ETF에 대해 직전 1일치만 수집하는 한계가 있다. `lagrange-collector backfill-etf --symbol <XXXXXX> --from <YYYY-MM-DD>`(또는 신규 종목 최초 `catch-up` 시 지정 시작일부터 100일 창 분할 수집 + KSD 6종 전수 검증) 경로를 구현한다.
